@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { createCacheStore } = require('./cache.js');
+const { createCacheStore, normalizeRedisUrl, sanitizeErrorMessage } = require('./cache.js');
 
 test('memory fallback cache stores, returns, and deletes entries', async () => {
   const store = createCacheStore({ redisUrl: '' });
@@ -126,4 +126,17 @@ test('redis client mode reads, writes, bumps epoch, and falls back gracefully on
   } finally {
     await store.close();
   }
+});
+
+test('normalizeRedisUrl strips accidental quotes and prefix, and sanitizeErrorMessage redacts secrets', () => {
+  assert.equal(
+    normalizeRedisUrl('REDIS_URL="rediss://default:secret@host.upstash.io:6379"'),
+    'rediss://default:secret@host.upstash.io:6379'
+  );
+  assert.equal(
+    normalizeRedisUrl('"rediss://default:secret@host.upstash.io:6379"'),
+    'rediss://default:secret@host.upstash.io:6379'
+  );
+  const sanitized = sanitizeErrorMessage(new Error('connect ENOENT //default:secret123@host.upstash.io:6379'));
+  assert.ok(!sanitized.includes('secret123'));
 });

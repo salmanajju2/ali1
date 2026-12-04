@@ -3,6 +3,23 @@ const Redis = require('ioredis');
 const TX_EPOCH_KEY = 'ali:meta:tx_epoch';
 const DEFAULT_MAX_MEMORY_ENTRIES = 500;
 
+function normalizeRedisUrl(raw) {
+  let value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return '';
+  if (/^REDIS_URL\s*=/i.test(value)) {
+    value = value.replace(/^REDIS_URL\s*=\s*/i, '').trim();
+  }
+  if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+
+function sanitizeErrorMessage(err) {
+  const msg = String(err?.message || err || 'Redis error');
+  return msg.replace(/rediss?:\/\/[^\s]+/gi, '[redacted-redis-url]').replace(/\/\/[^@\s]+@/g, '//[redacted]@');
+}
+
 function buildRedisOptions(redisUrl) {
   const lower = typeof redisUrl === 'string' ? redisUrl.toLowerCase() : '';
   const isTls = lower.startsWith('rediss://') || lower.includes('.upstash.io');
@@ -20,7 +37,7 @@ function buildRedisOptions(redisUrl) {
 }
 
 function createCacheStore(options = {}) {
-  const redisUrl = typeof options.redisUrl === 'string' ? options.redisUrl.trim() : '';
+  const redisUrl = normalizeRedisUrl(options.redisUrl);
   const maxMemoryEntries = Math.max(50, Number(options.maxMemoryEntries) || DEFAULT_MAX_MEMORY_ENTRIES);
 
   // Local L1/fallback store: key -> { valueJson, expiresAt }
@@ -48,11 +65,11 @@ function createCacheStore(options = {}) {
       });
       redis.on('error', (err) => {
         redisConnected = false;
-        lastRedisError = err?.message || 'Redis error';
+        lastRedisError = sanitizeErrorMessage(err);
       });
     } catch (err) {
       redis = null;
-      lastRedisError = err?.message || 'Failed to initialize Redis client';
+      lastRedisError = sanitizeErrorMessage(err);
       console.warn('⚠️ Redis init failed, using in-memory fallback cache:', lastRedisError);
     }
   }
@@ -94,7 +111,7 @@ function createCacheStore(options = {}) {
         }
         return null;
       } catch (err) {
-        lastRedisError = err?.message || 'Redis get failed';
+        lastRedisError = sanitizeErrorMessage(err);
       }
     }
 
@@ -118,7 +135,7 @@ function createCacheStore(options = {}) {
       try {
         await redis.set(key, jsonString, 'EX', safeTtl);
       } catch (err) {
-        lastRedisError = err?.message || 'Redis set failed';
+        lastRedisError = sanitizeErrorMessage(err);
       }
     }
   }
@@ -129,7 +146,7 @@ function createCacheStore(options = {}) {
       try {
         await redis.del(key);
       } catch (err) {
-        lastRedisError = err?.message || 'Redis del failed';
+        lastRedisError = sanitizeErrorMessage(err);
       }
     }
   }
@@ -148,7 +165,7 @@ function createCacheStore(options = {}) {
         await redis.set(TX_EPOCH_KEY, String(localTxEpoch), 'NX');
         return localTxEpoch;
       } catch (err) {
-        lastRedisError = err?.message || 'Redis epoch read failed';
+        lastRedisError = sanitizeErrorMessage(err);
       }
     }
     return localTxEpoch;
@@ -163,7 +180,7 @@ function createCacheStore(options = {}) {
           localTxEpoch = next;
         }
       } catch (err) {
-        lastRedisError = err?.message || 'Redis epoch bump failed';
+        lastRedisError = sanitizeErrorMessage(err);
       }
     }
     return localTxEpoch;
@@ -237,4 +254,6 @@ const cacheStore = createCacheStore({
 module.exports = {
   createCacheStore,
   cacheStore,
+  normalizeRedisUrl,
+  sanitizeErrorMessage,
 };
