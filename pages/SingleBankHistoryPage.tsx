@@ -13,7 +13,7 @@ const SingleBankHistoryPage: React.FC = () => {
   const { bankName } = useParams<{ bankName: string }>();
   const { user, transactions, settleBankBalance, deleteTransactionsByIds, locations, bankBalances, companyNames } = useAppContext();
 
-  const INTERNAL_POOL_BANKS = ['A K', 'S A', 'M A', 'ALI ENTERPRISES PNB', '790', 'ALI ENTERPRISES', 'FINO', 'SACHIN'];
+  const INTERNAL_POOL_BANKS = ['A K', 'S A', 'M A', 'ALI ENTERPRISES PNB', 'LAXMAN', 'ALI ENTERPRISES', 'FINO', 'SACHIN'];
   const isInternalPool = bankName && INTERNAL_POOL_BANKS.includes(bankName);
   const navigate = useNavigate();
   const [isSettling, setIsSettling] = React.useState(false);
@@ -196,7 +196,7 @@ const SingleBankHistoryPage: React.FC = () => {
       return;
     }
 
-    const maxAmount = Math.max(0, stats.balance);
+    const maxAmount = Math.max(0, closingBalance);
     if (amount > maxAmount && bankName !== 'ALI ENTERPRISES') {
       if (!window.confirm(`Amount ₹${amount} is more than current balance ₹${maxAmount}. Continue anyway?`)) return;
     }

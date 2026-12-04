@@ -6,6 +6,7 @@ class RealtimeSyncService {
   private socket: Socket | null = null;
   private isInitialized = false;
   private syncCallback: ((data?: any) => Promise<void>) | null = null;
+  private settingsCallback: ((settings: any) => void) | null = null;
   private pollCallback: (() => Promise<void>) | null = null;
   private onStatusChange: ((connected: boolean) => void) | null = null;
   private disconnectedPollTimer: number | null = null;
@@ -39,6 +40,10 @@ class RealtimeSyncService {
     this.pollCallback = callback;
     if (this.socket?.connected) this.stopDisconnectedPolling();
     else this.startDisconnectedPolling();
+  }
+
+  public setSettingsCallback(callback: ((settings: any) => void) | null) {
+    this.settingsCallback = callback;
   }
 
   public setStatusCallback(callback: (connected: boolean) => void) {
@@ -113,6 +118,12 @@ class RealtimeSyncService {
       console.log('📡 Received sync trigger:', data.action);
       if (this.syncCallback) {
         await this.syncCallback(data);
+      }
+    });
+
+    this.socket.on('settings-updated', (payload: any) => {
+      if (payload?.settings && this.settingsCallback) {
+        this.settingsCallback(payload.settings);
       }
     });
 

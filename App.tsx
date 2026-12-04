@@ -23,6 +23,7 @@ import ReportPage from './pages/ReportPage';
 import EditTransactionPage from './pages/EditTransactionPage';
 import UdharPage from './pages/UdharPage';
 import PersonUdharPage from './pages/PersonUdharPage';
+import CdmPdfPage from './pages/CdmPdfPage';
 
 const BackButtonHandler: React.FC = () => {
   useEffect(() => {
@@ -83,6 +84,7 @@ const App: React.FC = () => {
                         <Route path="/upi-credit" element={<UpiCreditPage />} />
                         <Route path="/report/:companyName" element={<ReportPage />} />
                         <Route path="/edit/:transactionId" element={<EditTransactionPage />} />
+                        <Route path="/cdm-pdf" element={<CdmPdfPage />} />
                         
                         <Route path="*" element={<Navigate to="/" replace />} />
                       </Routes>

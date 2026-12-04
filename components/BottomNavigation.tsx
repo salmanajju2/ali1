@@ -4,11 +4,13 @@ import { HomeIcon } from './icons/HomeIcon';
 import { ChartBarIcon } from './icons/ChartBarIcon';
 import { BookOpenIcon } from './icons/BookOpenIcon';
 import { UserIcon } from './icons/UserIcon';
+import { DocumentArrowDownIcon } from './icons/DocumentArrowDownIcon';
 
 const navItems = [
   { name: 'Home', path: '/', icon: HomeIcon },
   { name: 'History', path: '/history', icon: BookOpenIcon },
   { name: 'Summary', path: '/summary', icon: ChartBarIcon },
+  { name: 'CDM PDF', path: '/cdm-pdf', icon: DocumentArrowDownIcon },
   { name: 'Profile', path: '/profile', icon: UserIcon },
 ];
 

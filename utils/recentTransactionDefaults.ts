@@ -20,10 +20,11 @@ export const readRecentTransactionDefaults = (): RecentTransactionDefaults => {
     if (!saved) return EMPTY_RECENT_TRANSACTION_DEFAULTS;
 
     const parsed = JSON.parse(saved) as Partial<RecentTransactionDefaults>;
+    const rawAccount = typeof parsed.account === 'string' ? parsed.account : '';
     return {
       company: typeof parsed.company === 'string' ? parsed.company : '',
       location: typeof parsed.location === 'string' ? parsed.location : '',
-      account: typeof parsed.account === 'string' ? parsed.account : '',
+      account: rawAccount.trim() === '7902099709' ? 'LAXMAN' : rawAccount,
     };
   } catch {
     return EMPTY_RECENT_TRANSACTION_DEFAULTS;

@@ -306,6 +306,82 @@ export class AivenDatabaseService {
       return false;
     }
   }
+
+  async getAppSettings(): Promise<{
+    companies: string[];
+    locations: string[];
+    customBanks: { name: string; logo: string }[];
+    udharPeople: { name: string; color: string }[];
+    updatedAt?: string | null;
+  } | null> {
+    try {
+      const response = await this.fetchWithTimeout(`${this.baseUrl}/api/settings`);
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      const data = await response.json();
+      return {
+        companies: Array.isArray(data?.companies) ? data.companies : [],
+        locations: Array.isArray(data?.locations) ? data.locations : [],
+        customBanks: Array.isArray(data?.customBanks) ? data.customBanks : [],
+        udharPeople: Array.isArray(data?.udharPeople) ? data.udharPeople : [],
+        updatedAt: data?.updatedAt || null,
+      };
+    } catch (error) {
+      console.warn('Failed to fetch shared app settings:', error);
+      return null;
+    }
+  }
+
+  private async mutateSetting(path: string, method: 'POST' | 'PUT' | 'DELETE', body?: unknown) {
+    try {
+      const response = await this.fetchWithTimeout(`${this.baseUrl}${path}`, {
+        method,
+        headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      const data = await response.json();
+      return data?.settings || null;
+    } catch (error) {
+      console.error(`Failed to update shared setting (${method} ${path}):`, error);
+      return null;
+    }
+  }
+
+  addCompanySetting(name: string) {
+    return this.mutateSetting('/api/settings/companies', 'POST', { name });
+  }
+
+  deleteCompanySetting(name: string) {
+    return this.mutateSetting(`/api/settings/companies/${encodeURIComponent(name)}`, 'DELETE');
+  }
+
+  addLocationSetting(name: string) {
+    return this.mutateSetting('/api/settings/locations', 'POST', { name });
+  }
+
+  deleteLocationSetting(name: string) {
+    return this.mutateSetting(`/api/settings/locations/${encodeURIComponent(name)}`, 'DELETE');
+  }
+
+  addBankSetting(name: string, logo?: string) {
+    return this.mutateSetting('/api/settings/banks', 'POST', { name, logo });
+  }
+
+  updateBankSetting(oldName: string, newName: string) {
+    return this.mutateSetting(`/api/settings/banks/${encodeURIComponent(oldName)}`, 'PUT', { newName });
+  }
+
+  deleteBankSetting(name: string) {
+    return this.mutateSetting(`/api/settings/banks/${encodeURIComponent(name)}`, 'DELETE');
+  }
+
+  addUdharPersonSetting(name: string, color?: string) {
+    return this.mutateSetting('/api/settings/udhar-people', 'POST', { name, color });
+  }
+
+  deleteUdharPersonSetting(name: string) {
+    return this.mutateSetting(`/api/settings/udhar-people/${encodeURIComponent(name)}`, 'DELETE');
+  }
 }
 
 export const aivenDatabase = AivenDatabaseService.getInstance();

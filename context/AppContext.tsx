@@ -8,12 +8,18 @@ import { uploadSlip, deleteSlip } from '../services/storageService';
 import { realtimeSync } from '../services/RealtimeSyncService';
 import { reconcileAuthoritativeFullSync } from '../services/manualSyncReconciliation';
 
+export interface UdharPerson {
+  name: string;
+  color: string;
+}
+
 interface AppContextType {
   user: User | null;
   transactions: Transaction[];
   vault: NoteCounts;
   companyNames: string[];
   locations: string[];
+  udharPeople: UdharPerson[];
   personNames: string[];
   addTransaction: (newTransaction: Omit<Transaction, 'id'> & { manualDate?: string }) => Promise<void>;
   addForwardEntry: (debitTransaction: Omit<Transaction, 'id'>, creditTransaction: Omit<Transaction, 'id'>) => Promise<void>;
@@ -24,6 +30,8 @@ interface AppContextType {
   deleteCompany: (companyName: string) => Promise<void>;
   addLocation: (location: string) => Promise<void>;
   deleteLocation: (location: string) => Promise<void>;
+  addUdharPerson: (name: string) => Promise<void>;
+  deleteUdharPerson: (name: string) => Promise<void>;
   databaseConnected: boolean;
   socketConnected: boolean;
   syncStatus: 'idle' | 'syncing' | 'success' | 'error';
@@ -65,6 +73,42 @@ const generateNextTransactionId = (): string => {
   // Use timestamp for temporary client-side IDs to avoid collisions
   return `temp_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
 }
+
+const normalizeBankName = (bank?: string | null): string | undefined => {
+  if (!bank) return undefined;
+  const trimmed = String(bank).trim();
+  if (!trimmed) return undefined;
+  if (trimmed === '7902099709') return 'LAXMAN';
+  return trimmed;
+};
+
+const normalizeTransactionBank = (tx: Transaction): Transaction => {
+  const normalizedBank = normalizeBankName(tx.bank);
+  if (normalizedBank === tx.bank) return tx;
+  return { ...tx, bank: normalizedBank };
+};
+
+const DEFAULT_UDHAR_PEOPLE: UdharPerson[] = [
+  { name: 'LAXMAN', color: 'blue' },
+  { name: 'BM', color: 'orange' },
+];
+
+const sanitizeCustomBanks = (list: { name: string; logo: string }[]): { name: string; logo: string }[] => {
+  const seen = new Set<string>(BANK_NAMES.map(b => b.toUpperCase()));
+  const result: { name: string; logo: string }[] = [];
+  for (const item of list) {
+    if (!item || typeof item.name !== 'string') continue;
+    const upper = item.name.trim().toUpperCase();
+    const mapped = upper === '7902099709' ? 'LAXMAN' : upper;
+    if (!mapped || seen.has(mapped)) continue;
+    seen.add(mapped);
+    result.push({
+      name: mapped,
+      logo: item.logo || 'https://cdn-icons-png.flaticon.com/512/2830/2830284.png',
+    });
+  }
+  return result;
+};
 
 const normalizeIdentity = (value?: string | null): string => {
   return (value || '').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -355,6 +399,14 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       return LOCATIONS;
     }
   });
+  const [udharPeople, setUdharPeople] = useState<UdharPerson[]>(() => {
+    try {
+      const saved = localStorage.getItem('personal_udhar_people');
+      return saved ? JSON.parse(saved) : DEFAULT_UDHAR_PEOPLE;
+    } catch {
+      return DEFAULT_UDHAR_PEOPLE;
+    }
+  });
   const [databaseConnected, setDatabaseConnected] = useState(false);
   // RealtimeSyncService may connect before React registers its status callback.
   // Read the current singleton state on first render to avoid a stale Offline label.
@@ -413,7 +465,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         const incomingById = new Map<string, Transaction>();
         page.changes.forEach(change => {
           if ((change.action === 'add' || change.action === 'update') && change.transaction) {
-            incomingById.set(String(change.id), { ...change.transaction, isSynced: true });
+            incomingById.set(String(change.id), normalizeTransactionBank({ ...change.transaction, isSynced: true }));
           }
         });
         const protectedIds = new Set([
@@ -465,11 +517,98 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
   const [customBanks, setCustomBanks] = useState<{name: string, logo: string}[]>(() => {
     try {
       const saved = localStorage.getItem('customBanks');
-      return saved ? JSON.parse(saved) : [];
+      const parsed = saved ? JSON.parse(saved) : [];
+      const sanitized = Array.isArray(parsed) ? sanitizeCustomBanks(parsed) : [];
+      try { localStorage.setItem('customBanks', JSON.stringify(sanitized)); } catch {}
+      return sanitized;
     } catch {
       return [];
     }
   });
+
+  const applyServerSettings = useCallback((settings: {
+    companies?: string[];
+    locations?: string[];
+    customBanks?: { name: string; logo: string }[];
+    udharPeople?: UdharPerson[];
+  } | null) => {
+    if (!settings) return;
+    if (Array.isArray(settings.companies) && settings.companies.length > 0) {
+      setCompanyNames(settings.companies);
+      try { localStorage.setItem('companyNames', JSON.stringify(settings.companies)); } catch {}
+    }
+    if (Array.isArray(settings.locations) && settings.locations.length > 0) {
+      setLocations(settings.locations);
+      try { localStorage.setItem('locations', JSON.stringify(settings.locations)); } catch {}
+    }
+    if (Array.isArray(settings.customBanks)) {
+      const sanitized = sanitizeCustomBanks(settings.customBanks);
+      setCustomBanks(sanitized);
+      try { localStorage.setItem('customBanks', JSON.stringify(sanitized)); } catch {}
+    }
+    if (Array.isArray(settings.udharPeople)) {
+      setUdharPeople(settings.udharPeople);
+      try { localStorage.setItem('personal_udhar_people', JSON.stringify(settings.udharPeople)); } catch {}
+    }
+  }, []);
+
+  const syncSharedSettings = useCallback(async () => {
+    if (!currentUser) return;
+    let settings = await aivenDatabase.getAppSettings();
+    if (!settings) return;
+
+    // One-time migration: push any previously added localStorage-only items
+    // to PostgreSQL so every user and device receives them.
+    try {
+      if (!localStorage.getItem('ali_settings_migrated_v1')) {
+        const localCompanies: string[] = JSON.parse(localStorage.getItem('companyNames') || '[]');
+        const defaultCompanySet = new Set(defaultCompanyNames.map(c => c.toUpperCase()));
+        for (const comp of localCompanies) {
+          const upper = String(comp || '').trim().toUpperCase();
+          if (upper && !defaultCompanySet.has(upper) && !settings.companies.some(c => c.toUpperCase() === upper)) {
+            const updated = await aivenDatabase.addCompanySetting(upper);
+            if (updated) settings = updated;
+          }
+        }
+
+        const localLocs: string[] = JSON.parse(localStorage.getItem('locations') || '[]');
+        const defaultLocSet = new Set(LOCATIONS.map(l => l.toUpperCase()));
+        for (const loc of localLocs) {
+          const upper = String(loc || '').trim().toUpperCase();
+          if (upper && !defaultLocSet.has(upper) && !settings.locations.some(l => l.toUpperCase() === upper)) {
+            const updated = await aivenDatabase.addLocationSetting(upper);
+            if (updated) settings = updated;
+          }
+        }
+
+        const localBanks: { name: string; logo: string }[] = sanitizeCustomBanks(
+          JSON.parse(localStorage.getItem('customBanks') || '[]')
+        );
+        for (const bank of localBanks) {
+          if (!settings.customBanks.some(b => b.name.toUpperCase() === bank.name.toUpperCase())) {
+            const updated = await aivenDatabase.addBankSetting(bank.name, bank.logo);
+            if (updated) settings = updated;
+          }
+        }
+
+        const localPeople: UdharPerson[] = JSON.parse(localStorage.getItem('personal_udhar_people') || '[]');
+        const defaultPeopleSet = new Set(DEFAULT_UDHAR_PEOPLE.map(p => p.name.toUpperCase()));
+        for (const person of localPeople) {
+          const upper = String(person?.name || '').trim().toUpperCase();
+          if (upper && !defaultPeopleSet.has(upper) && !settings.udharPeople.some(p => p.name.toUpperCase() === upper)) {
+            const updated = await aivenDatabase.addUdharPersonSetting(upper, person.color);
+            if (updated) settings = updated;
+          }
+        }
+
+        localStorage.setItem('ali_settings_migrated_v1', '1');
+      }
+    } catch (migrationErr) {
+      console.warn('Settings migration note:', migrationErr);
+    }
+
+    applyServerSettings(settings);
+  }, [currentUser, applyServerSettings]);
 
   const allBankNames = useMemo(() => {
     const priority = ["PHONEPE QR", "GPAY QR", "SPICEMONEY QR", "LAXMAN", "SACHIN"];
@@ -644,7 +783,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         console.log(`✅ Manual sync confirmed ${queuedDeleteResult.confirmedIds.length} queued deletion(s).`);
       }
 
-      const localTransactions = await localDB.getTransactions();
+      const localTransactions = (await localDB.getTransactions()).map(normalizeTransactionBank);
       console.log(`💿 Loaded ${localTransactions.length} local transactions for sync.`);
 
       // ✅ Upload any unsynced (offline) local transactions to Aiven PostgreSQL first
@@ -737,8 +876,9 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       console.log(`📥 Manual Sync: Received ${fetchedTransactions.length} records for reconciliation.`);
 
       setDatabaseConnected(true);
+      void syncSharedSettings();
 
-      const syncedFromServer = fetchedTransactions.map(tx => ({ ...tx, isSynced: true }));
+      const syncedFromServer = fetchedTransactions.map(tx => normalizeTransactionBank({ ...tx, isSynced: true }));
 
       // ✅ Functional update: current UI state se pendingInMemory lo (fresh)
       setAllTransactions(prev => {
@@ -843,7 +983,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
           console.log(`✅ App-open sync confirmed ${queuedDeleteResult.confirmedIds.length} queued deletion(s).`);
         }
 
-        const localTransactions = await localDB.getTransactions();
+        const localTransactions = (await localDB.getTransactions()).map(normalizeTransactionBank);
         if (localTransactions && localTransactions.length > 0) {
           const sortedLocal = sortTransactionsByDate(filterDeletedIds(localTransactions));
           setAllTransactions(sortedLocal);
@@ -854,6 +994,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         // IndexedDB data is shown above immediately; a new APK receives only the
         // newest slice instead of waiting for all 10,616 rows to deserialize.
         aivenDatabase.initializeDatabase().catch(e => console.warn('DB init error (background):', e));
+        void syncSharedSettings();
         console.log('📥 Initial Sync: fetching the newest 1,000 Aiven PostgreSQL records.');
         const fetched: Transaction[] = await aivenDatabase.getRecentTransactions(1_000);
         // Seven rows only: this never delays the first transaction screen.
@@ -862,7 +1003,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         setDatabaseConnected(true);
 
         if (fetched.length > 0) {
-          const syncedFromAiven = fetched.map(tx => ({ ...tx, isSynced: true }));
+          const syncedFromAiven = fetched.map(tx => normalizeTransactionBank({ ...tx, isSynced: true }));
           const pendingLocal = localTransactions.filter(tx => !tx.isSynced);
           const mergedList = [...syncedFromAiven, ...localTransactions.filter(tx => tx.isSynced), ...pendingLocal];
           const finalSorted = sortTransactionsByDate(filterDeletedIds(deduplicateTransactions(mergedList)));
@@ -1025,7 +1166,10 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         // transaction history request, so a temporary inventory failure cannot
         // block normal transaction synchronization.
         void refreshScopedDatabaseVault();
-        const syncedFromAiven = fetched.map(tx => ({ ...tx, isSynced: true }));
+        if (force) {
+          void syncSharedSettings();
+        }
+        const syncedFromAiven = fetched.map(tx => normalizeTransactionBank({ ...tx, isSynced: true }));
         const localPriorityIds = new Set([
           ...pendingUpdateIdsRef.current,
           ...recentlyUpdatedIds,
@@ -1082,6 +1226,9 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     realtimeSync.setStatusCallback((connected: boolean) => {
       setSocketConnected(connected);
     });
+    realtimeSync.setSettingsCallback((settings) => {
+      applyServerSettings(settings);
+    });
 
     // App foreground mein forced full-refresh (cooldown bypass)
     realtimeSync.setPollCallback(() => refreshAllFromAiven(true));
@@ -1114,7 +1261,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         }
 
         if (remoteData.action === 'add' && remoteData.transaction) {
-          const incomingTx = { ...remoteData.transaction, isSynced: true };
+          const incomingTx = normalizeTransactionBank({ ...remoteData.transaction, isSynced: true });
 
           // ✅ BUG FIX: Agar yeh transaction delete ho chuki hai (pendingDeleteIds mein hai)
           // toh socket se aayi bhi ho toh wapas mat add karo — yahi ghost transaction ka cause tha!
@@ -1167,7 +1314,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
           }
         }
         else if (remoteData.action === 'update' && remoteData.transaction) {
-          const incomingTx = { ...remoteData.transaction, isSynced: true };
+          const incomingTx = normalizeTransactionBank({ ...remoteData.transaction, isSynced: true });
           const incomingId = String(incomingTx.id);
           const previousId = remoteData.previousTransaction?.id ? String(remoteData.previousTransaction.id) : null;
 
@@ -1274,18 +1421,20 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       if (fallbackPollTimer !== undefined) window.clearTimeout(fallbackPollTimer);
       if (realtimeRefreshTimer !== undefined) window.clearTimeout(realtimeRefreshTimer);
       window.removeEventListener('online', handleOnline);
+      realtimeSync.setSettingsCallback(null);
     };
   // recalculate functions useMemo se hain — yahan dep nahi chahiye
-  }, [currentUser]);
+  }, [currentUser, applyServerSettings, syncSharedSettings]);
 
   useEffect(() => {
     try {
       localStorage.setItem('companyNames', JSON.stringify(companyNames));
       localStorage.setItem('locations', JSON.stringify(locations));
+      localStorage.setItem('personal_udhar_people', JSON.stringify(udharPeople));
     } catch (error) {
       console.error("Failed to save dynamic settings to localStorage", error);
     }
-  }, [companyNames, locations]);
+  }, [companyNames, locations, udharPeople]);
 
   const addTransaction = useCallback(async (newTransactionData: Omit<Transaction, 'id'> & { manualDate?: string }) => {
     if (isSubmittingRef.current || isSubmitting) {
@@ -1301,14 +1450,14 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       let slipToStore = (newTransactionData as any).slip;
 
       const tempId = generateNextTransactionId();
-      const newTransaction: Transaction = {
+      const newTransaction: Transaction = normalizeTransactionBank({
         ...newTransactionData,
         id: tempId,
         clientId: tempId,
         date: transactionDate ? new Date(transactionDate).toISOString() : new Date().toISOString(),
         isSynced: false,
         slip: slipToStore
-      } as Transaction;
+      } as Transaction);
 
       // ✅ STEP 1: SABSE PEHLE LocalDB mein save karo (retry ke saath)
       // Chahe offline ho ya online — data pehle local mein safe hona chahiye
@@ -1615,9 +1764,11 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
   }, [isSubmitting, databaseConnected]);
 
   const updateTransaction = useCallback(async (updatedTransaction: Transaction & { manualDate?: string }) => {
-    const normalizedTransaction = updatedTransaction.manualDate
-      ? { ...updatedTransaction, date: new Date(updatedTransaction.manualDate).toISOString() }
-      : { ...updatedTransaction };
+    const normalizedTransaction = normalizeTransactionBank(
+      updatedTransaction.manualDate
+        ? { ...updatedTransaction, date: new Date(updatedTransaction.manualDate).toISOString() }
+        : { ...updatedTransaction }
+    );
 
     // An edit remains local-priority until PostgreSQL confirms its write. This prevents a
     // polling snapshot or a delayed socket event from temporarily restoring the old row.
@@ -1817,20 +1968,51 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
 
 
   const addCompany = useCallback(async (companyName: string) => {
-    setCompanyNames(prev => [...prev, companyName].sort());
-  }, []);
+    const upper = companyName.trim().toUpperCase();
+    if (!upper) return;
+    setCompanyNames(prev => prev.includes(upper) ? prev : [...prev, upper].sort());
+    const settings = await aivenDatabase.addCompanySetting(upper);
+    if (settings) applyServerSettings(settings);
+  }, [applyServerSettings]);
 
   const deleteCompany = useCallback(async (companyName: string) => {
-    setCompanyNames(prev => prev.filter(c => c !== companyName));
-  }, []);
+    const upper = companyName.trim().toUpperCase();
+    setCompanyNames(prev => prev.filter(c => c.toUpperCase() !== upper));
+    const settings = await aivenDatabase.deleteCompanySetting(upper);
+    if (settings) applyServerSettings(settings);
+  }, [applyServerSettings]);
 
   const addLocation = useCallback(async (location: string) => {
-    setLocations(prev => [...prev, location].sort());
-  }, []);
+    const upper = location.trim().toUpperCase();
+    if (!upper) return;
+    setLocations(prev => prev.includes(upper) ? prev : [...prev, upper].sort());
+    const settings = await aivenDatabase.addLocationSetting(upper);
+    if (settings) applyServerSettings(settings);
+  }, [applyServerSettings]);
 
   const deleteLocation = useCallback(async (location: string) => {
-    setLocations(prev => prev.filter(l => l !== location));
-  }, []);
+    const upper = location.trim().toUpperCase();
+    setLocations(prev => prev.filter(l => l.toUpperCase() !== upper));
+    const settings = await aivenDatabase.deleteLocationSetting(upper);
+    if (settings) applyServerSettings(settings);
+  }, [applyServerSettings]);
+
+  const addUdharPerson = useCallback(async (name: string) => {
+    const upper = name.trim().toUpperCase();
+    if (!upper) return;
+    const colors = ['blue', 'orange', 'green', 'purple', 'indigo', 'rose'];
+    const color = colors[udharPeople.length % colors.length];
+    setUdharPeople(prev => prev.some(p => p.name.toUpperCase() === upper) ? prev : [...prev, { name: upper, color }]);
+    const settings = await aivenDatabase.addUdharPersonSetting(upper, color);
+    if (settings) applyServerSettings(settings);
+  }, [applyServerSettings, udharPeople.length]);
+
+  const deleteUdharPerson = useCallback(async (name: string) => {
+    const upper = name.trim().toUpperCase();
+    setUdharPeople(prev => prev.filter(p => p.name.toUpperCase() !== upper));
+    const settings = await aivenDatabase.deleteUdharPersonSetting(upper);
+    if (settings) applyServerSettings(settings);
+  }, [applyServerSettings]);
 
 
   const clearLocalDB = useCallback(async () => {
@@ -1843,12 +2025,53 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     }
   }, []);
 
+  const addBank = useCallback(async (name: string, logo?: string) => {
+    const normalized = normalizeBankName(name)?.toUpperCase() || '';
+    if (!normalized) return;
+    const resolvedLogo = logo?.trim() || 'https://cdn-icons-png.flaticon.com/512/2830/2830284.png';
+    setCustomBanks(prev => {
+      const updated = sanitizeCustomBanks([...prev, { name: normalized, logo: resolvedLogo }]);
+      try { localStorage.setItem('customBanks', JSON.stringify(updated)); } catch {}
+      return updated;
+    });
+    const settings = await aivenDatabase.addBankSetting(normalized, resolvedLogo);
+    if (settings) applyServerSettings(settings);
+  }, [applyServerSettings]);
+
+  const deleteBank = useCallback(async (name: string) => {
+    const upper = name.trim().toUpperCase();
+    setCustomBanks(prev => {
+      const updated = prev.filter(b => b.name.toUpperCase() !== upper);
+      try { localStorage.setItem('customBanks', JSON.stringify(updated)); } catch {}
+      return updated;
+    });
+    const settings = await aivenDatabase.deleteBankSetting(upper);
+    if (settings) applyServerSettings(settings);
+  }, [applyServerSettings]);
+
+  const updateBank = useCallback(async (oldName: string, newName: string) => {
+    const oldUpper = oldName.trim().toUpperCase();
+    const newUpper = normalizeBankName(newName)?.toUpperCase() || '';
+    if (!oldUpper || !newUpper) return;
+    setCustomBanks(prev => {
+      const updated = sanitizeCustomBanks(prev.map(b => b.name.toUpperCase() === oldUpper ? { ...b, name: newUpper } : b));
+      try { localStorage.setItem('customBanks', JSON.stringify(updated)); } catch {}
+      return updated;
+    });
+    setAllTransactions(prev => prev.map(tx =>
+      tx.bank && tx.bank.trim().toUpperCase() === oldUpper ? { ...tx, bank: newUpper } : tx
+    ));
+    const settings = await aivenDatabase.updateBankSetting(oldUpper, newUpper);
+    if (settings) applyServerSettings(settings);
+  }, [applyServerSettings]);
+
   const value = {
     user: currentUser,
     transactions,
     vault,
     companyNames,
     locations,
+    udharPeople,
     personNames,
     addTransaction,
     addForwardEntry,
@@ -1859,6 +2082,8 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     deleteCompany,
     addLocation,
     deleteLocation,
+    addUdharPerson,
+    deleteUdharPerson,
     databaseConnected,
     socketConnected,
     syncStatus,
@@ -1867,22 +2092,9 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     bankBalances,
     totalSystemCount: allTransactions.length,
     reconnectSocket: () => realtimeSync.reconnect(),
-    addBank: async (name: string, logo?: string) => {
-      const newBank = { name, logo: logo || 'https://cdn-icons-png.flaticon.com/512/2830/2830284.png' };
-      const updated = [...customBanks, newBank];
-      setCustomBanks(updated);
-      try { localStorage.setItem('customBanks', JSON.stringify(updated)); } catch {}
-    },
-    deleteBank: async (name: string) => {
-      const updated = customBanks.filter(b => b.name !== name);
-      setCustomBanks(updated);
-      try { localStorage.setItem('customBanks', JSON.stringify(updated)); } catch {}
-    },
-    updateBank: async (oldName: string, newName: string) => {
-      const updated = customBanks.map(b => b.name === oldName ? { ...b, name: newName } : b);
-      setCustomBanks(updated);
-      try { localStorage.setItem('customBanks', JSON.stringify(updated)); } catch {}
-    },
+    addBank,
+    deleteBank,
+    updateBank,
     allBankNames,
     allBankLogos,
     userIdentityKeys,

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { UserIcon } from '../components/icons/UserIcon';
 import { ArrowLeftIcon } from '../components/icons/ArrowLeftIcon';
@@ -10,37 +10,18 @@ const UdharPage: React.FC = () => {
     const { 
         companyNames, 
         locations, 
+        udharPeople: people,
         addCompany, 
         deleteCompany, 
         addLocation, 
-        deleteLocation 
+        deleteLocation,
+        addUdharPerson,
+        deleteUdharPerson,
     } = useAppContext();
 
-    const [people, setPeople] = useState<{ name: string; color: string }[]>([]);
     const [newPersonName, setNewPersonName] = useState('');
     const [newCompany, setNewCompany] = useState('');
     const [newLocation, setNewLocation] = useState('');
-
-    // Load from localStorage on mount
-    useEffect(() => {
-        const savedPeople = localStorage.getItem('personal_udhar_people');
-        if (savedPeople) {
-            setPeople(JSON.parse(savedPeople));
-        } else {
-            // Initial default people
-            const initial = [
-                { name: 'LAXMAN', color: 'blue' },
-                { name: 'BM', color: 'orange' },
-            ];
-            setPeople(initial);
-            localStorage.setItem('personal_udhar_people', JSON.stringify(initial));
-        }
-    }, []);
-
-    const savePeople = (newList: { name: string; color: string }[]) => {
-        setPeople(newList);
-        localStorage.setItem('personal_udhar_people', JSON.stringify(newList));
-    };
 
     const handleAddPerson = (e: React.FormEvent) => {
         e.preventDefault();
@@ -51,11 +32,7 @@ const UdharPage: React.FC = () => {
             return;
         }
 
-        const colors = ['blue', 'orange', 'green', 'purple', 'indigo', 'rose'];
-        const randomColor = colors[people.length % colors.length];
-        
-        const newList = [...people, { name: newPersonName.trim().toUpperCase(), color: randomColor }];
-        savePeople(newList);
+        void addUdharPerson(newPersonName.trim().toUpperCase());
         setNewPersonName('');
     };
 
@@ -63,8 +40,7 @@ const UdharPage: React.FC = () => {
         e.preventDefault();
         e.stopPropagation();
         if (window.confirm(`Delete ${nameToDelete} from the list?`)) {
-            const newList = people.filter(p => p.name !== nameToDelete);
-            savePeople(newList);
+            void deleteUdharPerson(nameToDelete);
         }
     };
 

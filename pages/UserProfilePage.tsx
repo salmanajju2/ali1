@@ -9,6 +9,7 @@ import { StarIcon } from '../components/icons/StarIcon';
 import { WalletIcon } from '../components/icons/WalletIcon';
 import { ChevronRightIcon } from '../components/icons/ChevronRightIcon';
 import { BankIcon } from '../components/icons/BankIcon';
+import { DocumentArrowDownIcon } from '../components/icons/DocumentArrowDownIcon';
 import { aivenDatabase } from '../services/AivenDatabaseService';
 
 const UserProfilePage: React.FC = () => {
@@ -280,6 +281,24 @@ const UserProfilePage: React.FC = () => {
           <div className="text-left">
             <p className="font-black text-sm uppercase tracking-widest leading-none" style={{color:'#1E1B4B'}}>Data Management</p>
             <p className="text-[10px] font-bold mt-1.5 uppercase tracking-tight" style={{color:'#9CA3AF'}}>Manage Customers, Companies &amp; Locations</p>
+          </div>
+        </div>
+        <ChevronRightIcon className="h-5 w-5 group-hover:translate-x-1 transition-transform" style={{color:'#C7D2FE'} as any} />
+      </button>
+
+      {/* Axis CDM Dispute PDF Button */}
+      <button
+        onClick={() => navigate('/cdm-pdf')}
+        className="w-full flex items-center justify-between rounded-3xl shadow-sm p-5 active:scale-[0.98] transition-all group"
+        style={{background:'white',border:'1px solid #E0E7FF',boxShadow:'0 2px 8px rgba(99,102,241,0.06)'}}
+      >
+        <div className="flex items-center gap-4">
+          <div className="p-3 rounded-2xl transition-colors" style={{background:'#FFF1F2'}}>
+            <DocumentArrowDownIcon className="h-6 w-6" style={{color:'#E11D48'} as any} />
+          </div>
+          <div className="text-left">
+            <p className="font-black text-sm uppercase tracking-widest leading-none" style={{color:'#1E1B4B'}}>Axis CDM Dispute PDF</p>
+            <p className="text-[10px] font-bold mt-1.5 uppercase tracking-tight" style={{color:'#9CA3AF'}}>Generate Airtel Payments Bank CDM PDF</p>
           </div>
         </div>
         <ChevronRightIcon className="h-5 w-5 group-hover:translate-x-1 transition-transform" style={{color:'#C7D2FE'} as any} />

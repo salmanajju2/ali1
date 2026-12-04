@@ -7,11 +7,13 @@ import { BookOpenIcon } from './icons/BookOpenIcon';
 import { ChartBarIcon } from './icons/ChartBarIcon';
 import { BankIcon }     from './icons/BankIcon';
 import { UserIcon }     from './icons/UserIcon';
+import { DocumentArrowDownIcon } from './icons/DocumentArrowDownIcon';
 
 const navItems = [
   { label: 'Transaction', path: '/',        icon: HomeIcon     },
   { label: 'History',     path: '/history', icon: BookOpenIcon },
   { label: 'Summary',     path: '/summary', icon: ChartBarIcon },
+  { label: 'CDM PDF',     path: '/cdm-pdf', icon: DocumentArrowDownIcon },
   { label: 'Profile',     path: '/profile', icon: UserIcon     },
 ];
 

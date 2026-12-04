@@ -1,0 +1,240 @@
+const Redis = require('ioredis');
+
+const TX_EPOCH_KEY = 'ali:meta:tx_epoch';
+const DEFAULT_MAX_MEMORY_ENTRIES = 500;
+
+function buildRedisOptions(redisUrl) {
+  const lower = typeof redisUrl === 'string' ? redisUrl.toLowerCase() : '';
+  const isTls = lower.startsWith('rediss://') || lower.includes('.upstash.io');
+  return {
+    connectTimeout: 2500,
+    commandTimeout: 1500,
+    maxRetriesPerRequest: 1,
+    enableOfflineQueue: false,
+    lazyConnect: false,
+    retryStrategy(times) {
+      return Math.min(times * 1000, 15000);
+    },
+    ...(isTls ? { tls: { rejectUnauthorized: false } } : {}),
+  };
+}
+
+function createCacheStore(options = {}) {
+  const redisUrl = typeof options.redisUrl === 'string' ? options.redisUrl.trim() : '';
+  const maxMemoryEntries = Math.max(50, Number(options.maxMemoryEntries) || DEFAULT_MAX_MEMORY_ENTRIES);
+
+  // Local L1/fallback store: key -> { valueJson, expiresAt }
+  const memoryMap = new Map();
+  const inFlight = new Map();
+  let localTxEpoch = 1;
+  let redis = null;
+  let redisConnected = false;
+  let lastRedisError = null;
+
+  if (redisUrl) {
+    try {
+      const ClientCtor = options.RedisClient || Redis;
+      redis = new ClientCtor(redisUrl, buildRedisOptions(redisUrl));
+      redis.on('ready', () => {
+        redisConnected = true;
+        lastRedisError = null;
+        console.log('⚡ Redis cache connected and ready.');
+      });
+      redis.on('close', () => {
+        redisConnected = false;
+      });
+      redis.on('end', () => {
+        redisConnected = false;
+      });
+      redis.on('error', (err) => {
+        redisConnected = false;
+        lastRedisError = err?.message || 'Redis error';
+      });
+    } catch (err) {
+      redis = null;
+      lastRedisError = err?.message || 'Failed to initialize Redis client';
+      console.warn('⚠️ Redis init failed, using in-memory fallback cache:', lastRedisError);
+    }
+  }
+
+  function isRedisReady() {
+    return Boolean(redis && (redis.status === 'ready' || redisConnected));
+  }
+
+  function setMemory(key, jsonString, ttlSeconds) {
+    const ttlMs = Math.max(1, Number(ttlSeconds) || 30) * 1000;
+    if (memoryMap.has(key)) {
+      memoryMap.delete(key);
+    } else if (memoryMap.size >= maxMemoryEntries) {
+      const oldestKey = memoryMap.keys().next().value;
+      if (oldestKey !== undefined) memoryMap.delete(oldestKey);
+    }
+    memoryMap.set(key, {
+      valueJson: jsonString,
+      expiresAt: Date.now() + ttlMs,
+    });
+  }
+
+  function getMemory(key) {
+    const entry = memoryMap.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+      memoryMap.delete(key);
+      return null;
+    }
+    return entry.valueJson;
+  }
+
+  async function get(key) {
+    if (isRedisReady()) {
+      try {
+        const raw = await redis.get(key);
+        if (raw !== null && raw !== undefined) {
+          return JSON.parse(raw);
+        }
+        return null;
+      } catch (err) {
+        lastRedisError = err?.message || 'Redis get failed';
+      }
+    }
+
+    const localRaw = getMemory(key);
+    if (localRaw !== null) {
+      try {
+        return JSON.parse(localRaw);
+      } catch {
+        memoryMap.delete(key);
+      }
+    }
+    return null;
+  }
+
+  async function set(key, value, ttlSeconds = 60) {
+    const jsonString = JSON.stringify(value);
+    const safeTtl = Math.max(1, Math.floor(Number(ttlSeconds) || 60));
+    setMemory(key, jsonString, safeTtl);
+
+    if (isRedisReady()) {
+      try {
+        await redis.set(key, jsonString, 'EX', safeTtl);
+      } catch (err) {
+        lastRedisError = err?.message || 'Redis set failed';
+      }
+    }
+  }
+
+  async function del(key) {
+    memoryMap.delete(key);
+    if (isRedisReady()) {
+      try {
+        await redis.del(key);
+      } catch (err) {
+        lastRedisError = err?.message || 'Redis del failed';
+      }
+    }
+  }
+
+  async function getTxEpoch() {
+    if (isRedisReady()) {
+      try {
+        const raw = await redis.get(TX_EPOCH_KEY);
+        if (raw !== null && raw !== undefined) {
+          const parsed = Number.parseInt(raw, 10);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            localTxEpoch = parsed;
+            return parsed;
+          }
+        }
+        await redis.set(TX_EPOCH_KEY, String(localTxEpoch), 'NX');
+        return localTxEpoch;
+      } catch (err) {
+        lastRedisError = err?.message || 'Redis epoch read failed';
+      }
+    }
+    return localTxEpoch;
+  }
+
+  async function bumpTxEpoch() {
+    localTxEpoch += 1;
+    if (isRedisReady()) {
+      try {
+        const next = await redis.incr(TX_EPOCH_KEY);
+        if (Number.isFinite(next) && next > 0) {
+          localTxEpoch = next;
+        }
+      } catch (err) {
+        lastRedisError = err?.message || 'Redis epoch bump failed';
+      }
+    }
+    return localTxEpoch;
+  }
+
+  async function getOrSet(key, ttlSeconds, loaderFn) {
+    const cached = await get(key);
+    if (cached !== null) {
+      return cached;
+    }
+
+    if (inFlight.has(key)) {
+      return inFlight.get(key);
+    }
+
+    const promise = (async () => {
+      try {
+        const freshValue = await loaderFn();
+        if (freshValue !== undefined && freshValue !== null) {
+          await set(key, freshValue, ttlSeconds);
+        }
+        return freshValue;
+      } finally {
+        inFlight.delete(key);
+      }
+    })();
+
+    inFlight.set(key, promise);
+    return promise;
+  }
+
+  function getStatus() {
+    return {
+      configured: Boolean(redisUrl),
+      mode: isRedisReady() ? 'redis' : 'memory-fallback',
+      redisConnected: isRedisReady(),
+      memoryEntries: memoryMap.size,
+      txEpoch: localTxEpoch,
+      ...(lastRedisError ? { lastError: lastRedisError } : {}),
+    };
+  }
+
+  async function close() {
+    memoryMap.clear();
+    inFlight.clear();
+    if (redis && typeof redis.quit === 'function') {
+      try {
+        await redis.quit();
+      } catch {
+        redis.disconnect?.();
+      }
+    }
+  }
+
+  return {
+    get,
+    set,
+    del,
+    getTxEpoch,
+    bumpTxEpoch,
+    getOrSet,
+    getStatus,
+    close,
+  };
+}
+
+const cacheStore = createCacheStore({
+  redisUrl: process.env.REDIS_URL || '',
+});
+
+module.exports = {
+  createCacheStore,
+  cacheStore,
+};

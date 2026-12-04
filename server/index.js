@@ -7,6 +7,7 @@ const cors = require('cors');
 const path = require('path');
 const { Pool } = require('pg');
 const { createHash, createVerify, randomBytes, randomUUID, scryptSync, timingSafeEqual } = require('crypto');
+const { cacheStore } = require('./cache');
 
 const app = express();
 
@@ -241,6 +242,12 @@ async function findSessionUser(token) {
 async function findOrCreateFirebaseUser(decodedToken) {
   const email = normaliseEmail(decodedToken.email);
   if (!email) throw new Error('Firebase account has no verified email address.');
+  const authCacheKey = `ali:auth:uid:${decodedToken.uid}`;
+  const cachedUser = await cacheStore.get(authCacheKey);
+  if (cachedUser && cachedUser.email === email) {
+    return cachedUser;
+  }
+
   const displayName = String(decodedToken.name || email.split('@')[0] || 'User').trim().slice(0, 100);
   const existing = await pool.query(
     `SELECT id, email, display_name, is_admin, firebase_uid
@@ -259,6 +266,7 @@ async function findOrCreateFirebaseUser(decodedToken) {
        RETURNING id, email, display_name, is_admin, firebase_uid`,
       [decodedToken.uid, email, displayName, row.id]
     );
+    await cacheStore.set(authCacheKey, updated.rows[0], 60);
     return updated.rows[0];
   }
   const created = await pool.query(
@@ -267,6 +275,7 @@ async function findOrCreateFirebaseUser(decodedToken) {
      RETURNING id, email, display_name, is_admin, firebase_uid`,
     [randomUUID(), email, hashPassword(randomUUID()), decodedToken.uid, displayName, adminEmails.has(email)]
   );
+  await cacheStore.set(authCacheKey, created.rows[0], 60);
   return created.rows[0];
 }
 
@@ -679,6 +688,40 @@ async function ensureTransactionSchema() {
       FROM transactions
     `);
   }
+
+  // Shared application configuration (companies, locations, custom banks, partners)
+  // stored in PostgreSQL so every device and user sees additions/changes immediately.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  const defaultCompanies = [
+    'ASHIRVAD', 'CHARGE', 'BXU2', 'CHOLA', 'CMS', 'COMMISSION', 'DELIVERY', 'DIGAMBER',
+    'FINOVA', 'FLIPKART', 'FUSION', 'IMPS', 'KOTAK', 'LNT', 'M-CASH', 'MEESHO',
+    'NA', 'NEFT', 'ODH', 'RETURN M-CASH', 'SATIN', 'SATYA', 'SWABHIMAN', 'TOP UP', 'TVS',
+    'UJJIVAN', 'UNITY SMALL', 'XPREES BEES'
+  ];
+  const defaultLocations = ['KXU', 'BXU', 'RMU', 'RDP'];
+  const defaultCustomBanks = [];
+  const defaultUdharPeople = [
+    { name: 'LAXMAN', color: 'blue' },
+    { name: 'BM', color: 'orange' },
+  ];
+
+  const seedSetting = async (key, value) => {
+    await pool.query(
+      `INSERT INTO app_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO NOTHING`,
+      [key, JSON.stringify(value)]
+    );
+  };
+  await seedSetting('companies', defaultCompanies);
+  await seedSetting('locations', defaultLocations);
+  await seedSetting('custom_banks', defaultCustomBanks);
+  await seedSetting('udhar_people', defaultUdharPeople);
 }
 
 const schemaReady = ensureTransactionSchema().catch((err) => {
@@ -701,10 +744,10 @@ app.get('/api/health', async (_req, res) => {
   try {
     await schemaReady;
     await pool.query('SELECT 1');
-    res.json({ ok: true, database: 'connected' });
+    res.json({ ok: true, database: 'connected', cache: cacheStore.getStatus() });
   } catch (error) {
     console.error('Health check database failure:', error);
-    res.status(503).json({ ok: false, database: 'unavailable' });
+    res.status(503).json({ ok: false, database: 'unavailable', cache: cacheStore.getStatus() });
   }
 });
 
@@ -732,29 +775,273 @@ app.post('/api/auth/logout', (_req, res) => {
 // Authentication is enforced here rather than in the client so it cannot be bypassed.
 app.use('/api/transactions', requireAuth);
 app.use('/api/cash-note-inventory', requireAuth);
+app.use('/api/settings', requireAuth);
 app.use('/telegram', requireAuth);
 app.use('/cloudinary', requireAuth);
 
+function normalizeBankName(value) {
+  if (value === undefined || value === null) return null;
+  const trimmed = String(value).trim();
+  if (!trimmed) return null;
+  if (trimmed === '7902099709') return 'LAXMAN';
+  return trimmed;
+}
+
+const SETTINGS_CACHE_KEY = 'ali:settings:snapshot';
+
+async function getAppSettingsSnapshot(client = pool, options = {}) {
+  const useCache = client === pool && !options.bypassCache;
+  const loadFromDb = async () => {
+    const result = await client.query(`
+      SELECT key, value, updated_at AS "updatedAt"
+      FROM app_settings
+      WHERE key IN ('companies', 'locations', 'custom_banks', 'udhar_people')
+    `);
+    const map = {};
+    let updatedAt = null;
+    for (const row of result.rows) {
+      map[row.key] = row.value;
+      if (row.updatedAt && (!updatedAt || new Date(row.updatedAt).getTime() > new Date(updatedAt).getTime())) {
+        updatedAt = row.updatedAt;
+      }
+    }
+    const rawBanks = Array.isArray(map.custom_banks) ? map.custom_banks : [];
+    const normalizedBanks = rawBanks
+      .filter(b => b && typeof b.name === 'string' && b.name.trim() !== '' && b.name.trim() !== '7902099709')
+      .map(b => ({ name: b.name.trim().toUpperCase(), logo: typeof b.logo === 'string' ? b.logo : '' }));
+
+    return {
+      companies: Array.isArray(map.companies) ? map.companies : [],
+      locations: Array.isArray(map.locations) ? map.locations : [],
+      customBanks: normalizedBanks,
+      udharPeople: Array.isArray(map.udhar_people) ? map.udhar_people : [],
+      updatedAt,
+    };
+  };
+
+  if (useCache) {
+    return cacheStore.getOrSet(SETTINGS_CACHE_KEY, 300, loadFromDb);
+  }
+  return loadFromDb();
+}
+
+function publishSettingsEvent(snapshot) {
+  io.emit('settings-updated', {
+    eventId: randomUUID(),
+    emittedAt: new Date().toISOString(),
+    settings: snapshot,
+  });
+}
+
+async function updateAppSettingKey(key, updater) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const currentRes = await client.query(
+      `SELECT value FROM app_settings WHERE key = $1 FOR UPDATE`,
+      [key]
+    );
+    const currentValue = currentRes.rows[0]?.value ?? [];
+    const nextValue = await updater(currentValue, client);
+    await client.query(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ($1, $2::jsonb, CURRENT_TIMESTAMP)
+       ON CONFLICT (key) DO UPDATE
+       SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP`,
+      [key, JSON.stringify(nextValue)]
+    );
+    await client.query('COMMIT');
+    await cacheStore.del(SETTINGS_CACHE_KEY);
+    const snapshot = await getAppSettingsSnapshot(pool, { bypassCache: true });
+    await cacheStore.set(SETTINGS_CACHE_KEY, snapshot, 300);
+    publishSettingsEvent(snapshot);
+    return snapshot;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+app.get('/api/settings', async (_req, res) => {
+  await withDatabase(res, async () => {
+    res.json(await getAppSettingsSnapshot());
+  });
+});
+
+app.post('/api/settings/companies', async (req, res) => {
+  const name = String(req.body?.name || '').trim().toUpperCase();
+  if (!name) return res.status(400).json({ error: 'Company name is required.' });
+  await withDatabase(res, async () => {
+    const settings = await updateAppSettingKey('companies', (current) => {
+      const list = Array.isArray(current) ? [...current] : [];
+      if (!list.some(item => String(item).toUpperCase() === name)) {
+        list.push(name);
+      }
+      return list.sort((a, b) => String(a).localeCompare(String(b)));
+    });
+    res.json({ ok: true, settings });
+  });
+});
+
+app.delete('/api/settings/companies/:name', async (req, res) => {
+  const target = decodeURIComponent(String(req.params.name || '')).trim().toUpperCase();
+  if (!target) return res.status(400).json({ error: 'Company name is required.' });
+  await withDatabase(res, async () => {
+    const settings = await updateAppSettingKey('companies', (current) => {
+      const list = Array.isArray(current) ? current : [];
+      return list.filter(item => String(item).toUpperCase() !== target);
+    });
+    res.json({ ok: true, settings });
+  });
+});
+
+app.post('/api/settings/locations', async (req, res) => {
+  const name = String(req.body?.name || '').trim().toUpperCase();
+  if (!name) return res.status(400).json({ error: 'Location name is required.' });
+  await withDatabase(res, async () => {
+    const settings = await updateAppSettingKey('locations', (current) => {
+      const list = Array.isArray(current) ? [...current] : [];
+      if (!list.some(item => String(item).toUpperCase() === name)) {
+        list.push(name);
+      }
+      return list.sort((a, b) => String(a).localeCompare(String(b)));
+    });
+    res.json({ ok: true, settings });
+  });
+});
+
+app.delete('/api/settings/locations/:name', async (req, res) => {
+  const target = decodeURIComponent(String(req.params.name || '')).trim().toUpperCase();
+  if (!target) return res.status(400).json({ error: 'Location name is required.' });
+  await withDatabase(res, async () => {
+    const settings = await updateAppSettingKey('locations', (current) => {
+      const list = Array.isArray(current) ? current : [];
+      return list.filter(item => String(item).toUpperCase() !== target);
+    });
+    res.json({ ok: true, settings });
+  });
+});
+
+const BUILTIN_BANK_NAMES = new Set([
+  'ALI ENTERPRISES PNB', 'A K', 'S A', 'M A', 'ALI ENTERPRISES',
+  'LAXMAN', 'SACHIN', 'GPAY QR', 'SPICEMONEY QR', 'FINO',
+  'AXIS', 'BOB', 'PNB', 'PHONEPE QR',
+]);
+
+app.post('/api/settings/banks', async (req, res) => {
+  const rawName = String(req.body?.name || '').trim().toUpperCase();
+  const name = rawName === '7902099709' ? 'LAXMAN' : rawName;
+  const logo = String(req.body?.logo || '').trim() || 'https://cdn-icons-png.flaticon.com/512/2830/2830284.png';
+  if (!name) return res.status(400).json({ error: 'Bank name is required.' });
+  await withDatabase(res, async () => {
+    if (BUILTIN_BANK_NAMES.has(name)) {
+      return res.json({ ok: true, settings: await getAppSettingsSnapshot() });
+    }
+    const settings = await updateAppSettingKey('custom_banks', (current) => {
+      const list = Array.isArray(current) ? [...current] : [];
+      if (!list.some(b => b && String(b.name).toUpperCase() === name)) {
+        list.push({ name, logo });
+      }
+      return list;
+    });
+    res.json({ ok: true, settings });
+  });
+});
+
+app.put('/api/settings/banks/:name', async (req, res) => {
+  const oldName = decodeURIComponent(String(req.params.name || '')).trim().toUpperCase();
+  const rawNew = String(req.body?.newName || '').trim().toUpperCase();
+  const newName = rawNew === '7902099709' ? 'LAXMAN' : rawNew;
+  if (!oldName || !newName) return res.status(400).json({ error: 'Old and new bank names are required.' });
+  await withDatabase(res, async () => {
+    let renamedTransactions = false;
+    const settings = await updateAppSettingKey('custom_banks', async (current, client) => {
+      const list = Array.isArray(current) ? current : [];
+      const updated = list.map(b =>
+        b && String(b.name).toUpperCase() === oldName ? { ...b, name: newName } : b
+      );
+      if (oldName !== newName) {
+        const txUpdate = await client.query(
+          `UPDATE transactions SET bank = $2 WHERE upper(trim(bank)) = $1`,
+          [oldName, newName]
+        );
+        renamedTransactions = txUpdate.rowCount > 0;
+      }
+      return updated;
+    });
+    if (renamedTransactions) {
+      await cacheStore.bumpTxEpoch();
+      publishTransactionEvent('sync', { reason: 'bank-renamed' });
+    }
+    res.json({ ok: true, settings });
+  });
+});
+
+app.delete('/api/settings/banks/:name', async (req, res) => {
+  const target = decodeURIComponent(String(req.params.name || '')).trim().toUpperCase();
+  if (!target) return res.status(400).json({ error: 'Bank name is required.' });
+  await withDatabase(res, async () => {
+    const settings = await updateAppSettingKey('custom_banks', (current) => {
+      const list = Array.isArray(current) ? current : [];
+      return list.filter(b => b && String(b.name).toUpperCase() !== target);
+    });
+    res.json({ ok: true, settings });
+  });
+});
+
+app.post('/api/settings/udhar-people', async (req, res) => {
+  const name = String(req.body?.name || '').trim().toUpperCase();
+  const color = String(req.body?.color || 'blue').trim();
+  if (!name) return res.status(400).json({ error: 'Partner name is required.' });
+  await withDatabase(res, async () => {
+    const settings = await updateAppSettingKey('udhar_people', (current) => {
+      const list = Array.isArray(current) ? [...current] : [];
+      if (!list.some(p => p && String(p.name).toUpperCase() === name)) {
+        list.push({ name, color });
+      }
+      return list;
+    });
+    res.json({ ok: true, settings });
+  });
+});
+
+app.delete('/api/settings/udhar-people/:name', async (req, res) => {
+  const target = decodeURIComponent(String(req.params.name || '')).trim().toUpperCase();
+  if (!target) return res.status(400).json({ error: 'Partner name is required.' });
+  await withDatabase(res, async () => {
+    const settings = await updateAppSettingKey('udhar_people', (current) => {
+      const list = Array.isArray(current) ? current : [];
+      return list.filter(p => p && String(p.name).toUpperCase() !== target);
+    });
+    res.json({ ok: true, settings });
+  });
+});
+
 // 5. REST API for Transactions (Aiven PostgreSQL)
 async function getCashNoteInventorySnapshot() {
-  const result = await pool.query(`
-    SELECT denomination, note_count::float8 AS count, updated_at AS "updatedAt"
-    FROM cash_note_inventory
-    ORDER BY denomination DESC
-  `);
-  const counts = {};
-  let totalValue = 0;
-  let updatedAt = null;
-  for (const row of result.rows) {
-    const denomination = Number(row.denomination);
-    const count = Number(row.count) || 0;
-    counts[denomination] = count;
-    totalValue += denomination * count;
-    if (!updatedAt || new Date(row.updatedAt).getTime() > new Date(updatedAt).getTime()) {
-      updatedAt = row.updatedAt;
+  const epoch = await cacheStore.getTxEpoch();
+  return cacheStore.getOrSet(`ali:inv:global:e${epoch}`, 120, async () => {
+    const result = await pool.query(`
+      SELECT denomination, note_count::float8 AS count, updated_at AS "updatedAt"
+      FROM cash_note_inventory
+      ORDER BY denomination DESC
+    `);
+    const counts = {};
+    let totalValue = 0;
+    let updatedAt = null;
+    for (const row of result.rows) {
+      const denomination = Number(row.denomination);
+      const count = Number(row.count) || 0;
+      counts[denomination] = count;
+      totalValue += denomination * count;
+      if (!updatedAt || new Date(row.updatedAt).getTime() > new Date(updatedAt).getTime()) {
+        updatedAt = row.updatedAt;
+      }
     }
-  }
-  return { counts, totalValue, updatedAt };
+    return { counts, totalValue, updatedAt };
+  });
 }
 
 // This endpoint transfers only seven denomination rows. It is used for the
@@ -773,34 +1060,38 @@ function normalizeCashInventoryOwnerKey(value) {
 async function getUserCashNoteInventorySnapshot(identityValues) {
   const ownerKeys = [...new Set(
     identityValues.map(normalizeCashInventoryOwnerKey).filter(Boolean)
-  )].slice(0, 8);
-  const result = await pool.query(`
-    WITH denominations(denomination) AS (VALUES (500), (200), (100), (50), (20), (10), (1))
-    SELECT
-      denominations.denomination,
-      COALESCE(SUM(inventory.note_count), 0)::float8 AS count,
-      MAX(inventory.updated_at) AS "updatedAt"
-    FROM denominations
-    LEFT JOIN cash_note_inventory_by_user AS inventory
-      ON inventory.denomination = denominations.denomination
-      AND inventory.owner_key = ANY($1::text[])
-    GROUP BY denominations.denomination
-    ORDER BY denominations.denomination DESC
-  `, [ownerKeys]);
+  )].sort().slice(0, 8);
+  const epoch = await cacheStore.getTxEpoch();
+  const keysHash = createHash('sha1').update(ownerKeys.join('|')).digest('hex').slice(0, 16);
+  return cacheStore.getOrSet(`ali:inv:user:e${epoch}:${keysHash}`, 120, async () => {
+    const result = await pool.query(`
+      WITH denominations(denomination) AS (VALUES (500), (200), (100), (50), (20), (10), (1))
+      SELECT
+        denominations.denomination,
+        COALESCE(SUM(inventory.note_count), 0)::float8 AS count,
+        MAX(inventory.updated_at) AS "updatedAt"
+      FROM denominations
+      LEFT JOIN cash_note_inventory_by_user AS inventory
+        ON inventory.denomination = denominations.denomination
+        AND inventory.owner_key = ANY($1::text[])
+      GROUP BY denominations.denomination
+      ORDER BY denominations.denomination DESC
+    `, [ownerKeys]);
 
-  const counts = {};
-  let totalValue = 0;
-  let updatedAt = null;
-  for (const row of result.rows) {
-    const denomination = Number(row.denomination);
-    const count = Number(row.count) || 0;
-    counts[denomination] = count;
-    totalValue += denomination * count;
-    if (row.updatedAt && (!updatedAt || new Date(row.updatedAt).getTime() > new Date(updatedAt).getTime())) {
-      updatedAt = row.updatedAt;
+    const counts = {};
+    let totalValue = 0;
+    let updatedAt = null;
+    for (const row of result.rows) {
+      const denomination = Number(row.denomination);
+      const count = Number(row.count) || 0;
+      counts[denomination] = count;
+      totalValue += denomination * count;
+      if (row.updatedAt && (!updatedAt || new Date(row.updatedAt).getTime() > new Date(updatedAt).getTime())) {
+        updatedAt = row.updatedAt;
+      }
     }
-  }
-  return { counts, totalValue, updatedAt };
+    return { counts, totalValue, updatedAt };
+  });
 }
 
 // The client supplies its Firebase display-name/email aliases. The database
@@ -871,13 +1162,17 @@ function parseTransactionLimit(value, fallback = -1) {
 app.get('/api/transactions/recent', async (req, res) => {
   const limit = Math.min(parseInt(req.query.limit) || 500, 2000);
   await withDatabase(res, async () => {
-    const result = await pool.query(`
-      SELECT ${transactionSummaryFields}
-      FROM transactions
-      ORDER BY transactions.id DESC
-      LIMIT $1
-    `, [limit]);
-    res.json(result.rows);
+    const epoch = await cacheStore.getTxEpoch();
+    const rows = await cacheStore.getOrSet(`ali:tx:recent:e${epoch}:l${limit}`, 60, async () => {
+      const result = await pool.query(`
+        SELECT ${transactionSummaryFields}
+        FROM transactions
+        ORDER BY transactions.id DESC
+        LIMIT $1
+      `, [limit]);
+      return result.rows;
+    });
+    res.json(rows);
   });
 });
 
@@ -886,19 +1181,27 @@ const { buildHistoryQuery } = require('./historyQuery');
 
 app.get('/api/transactions/history', async (req, res) => {
   await withDatabase(res, async () => {
-    const query = buildHistoryQuery(req.query, transactionSummaryFields);
-    const result = await pool.query(query.text, query.values);
-    const rows = result.rows;
-    let hasMore = false;
-    if (rows.length > query.limit) {
-      rows.pop();
-      hasMore = true;
-    }
-    res.json({
-      transactions: rows,
-      hasMore,
-      nextBeforeId: rows.length > 0 ? rows[rows.length - 1].id : null,
+    const epoch = await cacheStore.getTxEpoch();
+    const sortedQueryEntries = Object.entries(req.query || {})
+      .filter(([, v]) => v !== undefined && v !== '')
+      .sort(([a], [b]) => a.localeCompare(b));
+    const queryHash = createHash('sha1').update(JSON.stringify(sortedQueryEntries)).digest('hex').slice(0, 16);
+    const payload = await cacheStore.getOrSet(`ali:tx:history:e${epoch}:${queryHash}`, 45, async () => {
+      const query = buildHistoryQuery(req.query, transactionSummaryFields);
+      const result = await pool.query(query.text, query.values);
+      const rows = result.rows;
+      let hasMore = false;
+      if (rows.length > query.limit) {
+        rows.pop();
+        hasMore = true;
+      }
+      return {
+        transactions: rows,
+        hasMore,
+        nextBeforeId: rows.length > 0 ? rows[rows.length - 1].id : null,
+      };
     });
+    res.json(payload);
   });
 });
 
@@ -925,53 +1228,57 @@ app.get('/api/transactions/changes', async (req, res) => {
   const after = Math.max(0, Number.parseInt(String(req.query.after || '0'), 10) || 0);
   const limit = Math.min(Math.max(Number.parseInt(String(req.query.limit || '500'), 10) || 500, 1), 1_000);
   await withDatabase(res, async () => {
-    const result = await pool.query(`
-      SELECT
-        c.change_id::text AS cursor,
-        c.action AS "changeAction",
-        c.transaction_id::text AS "transactionId",
-        t.id::text AS id, t.date, t.manual_date AS "manualDate", t.amount::float8 AS amount,
-        t.type, t.company, t.person, t.notes, t.payment_method AS "paymentMethod", t.location,
-        t.recorded_by AS "recordedBy", t.bank,
-        CASE
-          WHEN t.slip IS NULL OR t.slip = '' THEN NULL
-          WHEN t.slip LIKE 'data:%' THEN 'lazy-slip:' || t.id::text
-          ELSE t.slip
-        END AS slip,
-        t.breakdown, t.is_synced AS "isSynced", t.is_settlement AS "isSettlement", t.client_id AS "clientId"
-      FROM transaction_change_log c
-      LEFT JOIN transactions t ON t.id = c.transaction_id
-      WHERE c.change_id > $1
-      ORDER BY c.change_id ASC
-      LIMIT $2
-    `, [after, limit]);
+    const epoch = await cacheStore.getTxEpoch();
+    const payload = await cacheStore.getOrSet(`ali:tx:changes:e${epoch}:a${after}:l${limit}`, 60, async () => {
+      const result = await pool.query(`
+        SELECT
+          c.change_id::text AS cursor,
+          c.action AS "changeAction",
+          c.transaction_id::text AS "transactionId",
+          t.id::text AS id, t.date, t.manual_date AS "manualDate", t.amount::float8 AS amount,
+          t.type, t.company, t.person, t.notes, t.payment_method AS "paymentMethod", t.location,
+          t.recorded_by AS "recordedBy", t.bank,
+          CASE
+            WHEN t.slip IS NULL OR t.slip = '' THEN NULL
+            WHEN t.slip LIKE 'data:%' THEN 'lazy-slip:' || t.id::text
+            ELSE t.slip
+          END AS slip,
+          t.breakdown, t.is_synced AS "isSynced", t.is_settlement AS "isSettlement", t.client_id AS "clientId"
+        FROM transaction_change_log c
+        LEFT JOIN transactions t ON t.id = c.transaction_id
+        WHERE c.change_id > $1
+        ORDER BY c.change_id ASC
+        LIMIT $2
+      `, [after, limit]);
 
-    const changes = result.rows.map(row => ({
-      cursor: row.cursor,
-      action: row.changeAction,
-      id: row.transactionId,
-      transaction: row.id ? {
-        id: row.id,
-        date: row.date,
-        manualDate: row.manualDate,
-        amount: row.amount,
-        type: row.type,
-        company: row.company,
-        person: row.person,
-        notes: row.notes,
-        paymentMethod: row.paymentMethod,
-        location: row.location,
-        recordedBy: row.recordedBy,
-        bank: row.bank,
-        slip: row.slip,
-        breakdown: row.breakdown,
-        isSynced: row.isSynced,
-        isSettlement: row.isSettlement,
-        clientId: row.clientId,
-      } : null,
-    }));
-    const lastCursor = changes.length > 0 ? changes[changes.length - 1].cursor : String(after);
-    res.json({ changes, nextCursor: lastCursor, hasMore: changes.length === limit });
+      const changes = result.rows.map(row => ({
+        cursor: row.cursor,
+        action: row.changeAction,
+        id: row.transactionId,
+        transaction: row.id ? {
+          id: row.id,
+          date: row.date,
+          manualDate: row.manualDate,
+          amount: row.amount,
+          type: row.type,
+          company: row.company,
+          person: row.person,
+          notes: row.notes,
+          paymentMethod: row.paymentMethod,
+          location: row.location,
+          recordedBy: row.recordedBy,
+          bank: row.bank,
+          slip: row.slip,
+          breakdown: row.breakdown,
+          isSynced: row.isSynced,
+          isSettlement: row.isSettlement,
+          clientId: row.clientId,
+        } : null,
+      }));
+      const lastCursor = changes.length > 0 ? changes[changes.length - 1].cursor : String(after);
+      return { changes, nextCursor: lastCursor, hasMore: changes.length === limit };
+    });
+    res.json(payload);
   });
 });
 
@@ -1027,11 +1334,13 @@ app.post('/api/transactions', async (req, res) => {
       tx.date || new Date().toISOString(), tx.manualDate || null, Number(tx.amount) || 0,
       tx.type || 'credit', tx.company || null, tx.person || null, tx.notes || '',
       tx.paymentMethod || 'cash', tx.location || '', tx.recordedBy || null,
-      tx.bank || null, tx.slip || null, JSON.stringify(tx.breakdown || {}),
+      normalizeBankName(tx.bank), tx.slip || null, JSON.stringify(tx.breakdown || {}),
       Boolean(tx.isSettlement), tx.clientId || null
     ];
     const result = await pool.query(query, values);
     const transaction = result.rows[0];
+    await cacheStore.bumpTxEpoch();
+    await cacheStore.set(`ali:tx:item:${transaction.id}`, transaction, 120);
     // The REST mutation is authoritative. Fetch latest note inventory and broadcast immediately.
     const noteInventory = await getCashNoteInventorySnapshot();
     publishTransactionEvent('add', { transaction: transactionForRealtime(transaction), noteInventory });
@@ -1046,12 +1355,17 @@ app.get('/api/transactions/:id', async (req, res) => {
     return res.status(400).json({ error: 'A valid transaction id is required.' });
   }
   await withDatabase(res, async () => {
+    const cacheKey = `ali:tx:item:${id}`;
+    const cached = await cacheStore.get(cacheKey);
+    if (cached) return res.json(cached);
+
     const result = await pool.query(`
       SELECT ${transactionSelectFields}
       FROM transactions
       WHERE id = $1
     `, [id]);
     if (result.rowCount === 0) return res.status(404).json({ error: 'Transaction not found.' });
+    await cacheStore.set(cacheKey, result.rows[0], 120);
     res.json(result.rows[0]);
   });
 });
@@ -1080,12 +1394,14 @@ app.put('/api/transactions/:id', async (req, res) => {
       tx.date || new Date().toISOString(), tx.manualDate || null, Number(tx.amount) || 0,
       tx.type || 'credit', tx.company || null, tx.person || null, tx.notes || '',
       tx.paymentMethod || 'cash', tx.location || '', tx.recordedBy || null,
-      tx.bank || null, tx.slip || null, JSON.stringify(tx.breakdown || {}),
+      normalizeBankName(tx.bank), tx.slip || null, JSON.stringify(tx.breakdown || {}),
       Boolean(tx.isSettlement), tx.clientId || null, id
     ];
     const result = await pool.query(query, values);
     if (result.rowCount === 0) return res.status(404).json({ error: 'Transaction not found.' });
     const transaction = result.rows[0];
+    await cacheStore.bumpTxEpoch();
+    await cacheStore.set(`ali:tx:item:${transaction.id}`, transaction, 120);
     // Broadcast the committed PostgreSQL row and updated inventory together.
     const noteInventory = await getCashNoteInventorySnapshot();
     publishTransactionEvent('update', { transaction: transactionForRealtime(transaction), noteInventory });
@@ -1102,6 +1418,8 @@ app.delete('/api/transactions/:id', async (req, res) => {
     const result = await pool.query('DELETE FROM transactions WHERE id=$1', [id]);
     if (result.rowCount === 0) return res.status(404).json({ error: 'Transaction not found.' });
 
+    await cacheStore.bumpTxEpoch();
+    await cacheStore.del(`ali:tx:item:${id}`);
     // Broadcast confirmed deletion together with updated inventory.
     const noteInventory = await getCashNoteInventorySnapshot();
     publishTransactionEvent('delete', { ids: [String(id)], noteInventory });

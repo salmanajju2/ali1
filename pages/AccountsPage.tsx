@@ -5,6 +5,7 @@ import { BANK_NAMES } from '../constants';
 import { BankIcon } from '../components/icons/BankIcon';
 import { ArrowPathIcon } from '../components/icons/ArrowPathIcon';
 import { TrashIcon } from '../components/icons/TrashIcon';
+import { DocumentArrowDownIcon } from '../components/icons/DocumentArrowDownIcon';
 
 /* ─── tiny helper ─────────────────────────────────────── */
 const fmt = (n: number) =>
@@ -392,20 +393,30 @@ const AccountsPage: React.FC = () => {
     <div className="w-full max-w-2xl mx-auto px-3 sm:px-4 pb-48 md:pb-10 space-y-5">
 
       {/* ── Header ── */}
-      <div className="pt-5 pb-1 flex items-center justify-between">
+      <div className="pt-5 pb-1 flex items-center justify-between gap-2">
         <div>
           <h1 style={{color:'#1E1B4B'}} className="text-2xl font-black tracking-tight">Accounts</h1>
           <p style={{color:'#9CA3AF'}} className="text-[10px] font-black uppercase tracking-widest mt-0.5">Live Bank Balances</p>
         </div>
-        <button
-          onClick={() => setAddAccountModal(true)}
-          className="flex items-center gap-2 px-4 py-2 bg-gradient-to-tr from-blue-600 to-indigo-700 rounded-2xl shadow-lg shadow-blue-500/25 text-white active:scale-95 transition-all"
-        >
-          <span className="text-[10px] font-black uppercase tracking-widest">Add Account</span>
-          <div className="p-1 bg-white/20 rounded-lg">
-            <BankIcon className="h-4 w-4" />
-          </div>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => navigate('/cdm-pdf')}
+            className="flex items-center gap-1.5 px-3 py-2 bg-rose-50 border border-rose-200 rounded-2xl text-rose-600 active:scale-95 transition-all"
+            title="Generate Axis CDM Dispute PDF"
+          >
+            <DocumentArrowDownIcon className="h-4 w-4" />
+            <span className="text-[10px] font-black uppercase tracking-widest">CDM PDF</span>
+          </button>
+          <button
+            onClick={() => setAddAccountModal(true)}
+            className="flex items-center gap-2 px-4 py-2 bg-gradient-to-tr from-blue-600 to-indigo-700 rounded-2xl shadow-lg shadow-blue-500/25 text-white active:scale-95 transition-all"
+          >
+            <span className="text-[10px] font-black uppercase tracking-widest">Add Account</span>
+            <div className="p-1 bg-white/20 rounded-lg">
+              <BankIcon className="h-4 w-4" />
+            </div>
+          </button>
+        </div>
       </div>
 
       {/* ── Grand Total Hero Card ── */}
@@ -484,7 +495,7 @@ const AccountsPage: React.FC = () => {
           const balance = getBankBalance(bank);
           const isSpicemoney = bank === 'SPICEMONEY QR';
           const isSettlable = bank !== 'ALI ENTERPRISES' && bank !== 'FINO' && !isSpicemoney;
-          const hasComm = ['SPICEMONEY QR', 'FINO', 'ALI ENTERPRISES', '790', 'SACHIN'].includes(bank);
+          const hasComm = ['SPICEMONEY QR', 'FINO', 'ALI ENTERPRISES', 'LAXMAN', 'SACHIN'].includes(bank);
           const hasFino = ['A K', 'S A', 'M A', 'PHONEPE QR', 'GPAY QR'].includes(bank);
           const isPositive = balance >= 0;
           const isMaster = bank === 'ALI ENTERPRISES';
