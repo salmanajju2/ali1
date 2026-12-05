@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-const origin = process.env.ALI_API_ORIGIN || 'https://ali-ltyt.onrender.com';
+const origin = process.env.ALI_API_ORIGIN || 'https://ali1-8qpe.onrender.com';
 const testToken = process.env.TEST_FIREBASE_ID_TOKEN || '';
 if (!testToken) {
   console.log('⏭️ Skipped: set TEST_FIREBASE_ID_TOKEN to run authenticated live cursor checks.');

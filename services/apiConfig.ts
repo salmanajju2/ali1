@@ -1,6 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 
-const RENDER_API_ORIGIN = 'https://ali-ltyt.onrender.com';
+const RENDER_API_ORIGIN = 'https://ali1-8qpe.onrender.com';
 const configuredOrigin = import.meta.env.VITE_API_ORIGIN?.replace(/\/$/, '');
 
 /**

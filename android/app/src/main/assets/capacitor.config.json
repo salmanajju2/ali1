@@ -13,6 +13,7 @@
 	},
 	"server": {
 		"allowNavigation": [
+			"ali1-8qpe.onrender.com",
 			"ali-ltyt.onrender.com",
 			"*.onrender.com"
 		]

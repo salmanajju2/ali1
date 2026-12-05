@@ -16,6 +16,7 @@ const config: CapacitorConfig = {
   server: {
     // APK ke liye Socket server hostname explicitly allow karo
     allowNavigation: [
+      'ali1-8qpe.onrender.com',
       'ali-ltyt.onrender.com',
       '*.onrender.com',
     ],

@@ -526,6 +526,55 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     }
   });
 
+  const pendingSettingsMutationsRef = useRef(0);
+  const settingsSyncInProgressRef = useRef(false);
+
+  type PendingSettingOp =
+    | { kind: 'addCompany' | 'deleteCompany' | 'addLocation' | 'deleteLocation' | 'deleteBank' | 'deleteUdharPerson'; name: string }
+    | { kind: 'addBank'; name: string; logo: string }
+    | { kind: 'updateBank'; oldName: string; newName: string }
+    | { kind: 'addUdharPerson'; name: string; color: string };
+
+  const PENDING_SETTINGS_OPS_KEY = 'ali_pending_settings_ops_v1';
+
+  const readPendingSettingOps = (): PendingSettingOp[] => {
+    try {
+      const raw = localStorage.getItem(PENDING_SETTINGS_OPS_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const writePendingSettingOps = (ops: PendingSettingOp[]) => {
+    try {
+      if (ops.length === 0) localStorage.removeItem(PENDING_SETTINGS_OPS_KEY);
+      else localStorage.setItem(PENDING_SETTINGS_OPS_KEY, JSON.stringify(ops));
+    } catch {}
+  };
+
+  const enqueuePendingSettingOp = (op: PendingSettingOp) => {
+    const existing = readPendingSettingOps();
+    existing.push(op);
+    writePendingSettingOps(existing);
+  };
+
+  const executePendingSettingOp = async (op: PendingSettingOp) => {
+    switch (op.kind) {
+      case 'addCompany': return aivenDatabase.addCompanySetting(op.name);
+      case 'deleteCompany': return aivenDatabase.deleteCompanySetting(op.name);
+      case 'addLocation': return aivenDatabase.addLocationSetting(op.name);
+      case 'deleteLocation': return aivenDatabase.deleteLocationSetting(op.name);
+      case 'addBank': return aivenDatabase.addBankSetting(op.name, op.logo);
+      case 'updateBank': return aivenDatabase.updateBankSetting(op.oldName, op.newName);
+      case 'deleteBank': return aivenDatabase.deleteBankSetting(op.name);
+      case 'addUdharPerson': return aivenDatabase.addUdharPersonSetting(op.name, op.color);
+      case 'deleteUdharPerson': return aivenDatabase.deleteUdharPersonSetting(op.name);
+      default: return null;
+    }
+  };
+
   const applyServerSettings = useCallback((settings: {
     companies?: string[];
     locations?: string[];
@@ -533,6 +582,9 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     udharPeople?: UdharPerson[];
   } | null) => {
     if (!settings) return;
+    if (pendingSettingsMutationsRef.current > 0 || readPendingSettingOps().length > 0) {
+      return;
+    }
     if (Array.isArray(settings.companies) && settings.companies.length > 0) {
       setCompanyNames(settings.companies);
       try { localStorage.setItem('companyNames', JSON.stringify(settings.companies)); } catch {}
@@ -553,19 +605,43 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
   }, []);
 
   const syncSharedSettings = useCallback(async () => {
-    if (!currentUser) return;
-    let settings = await aivenDatabase.getAppSettings();
+    if (!currentUser || pendingSettingsMutationsRef.current > 0 || settingsSyncInProgressRef.current) return;
+    settingsSyncInProgressRef.current = true;
+    try {
+
+    // First replay any settings additions/edits/deletes queued while offline
+    const pendingOps = readPendingSettingOps();
+    let latestSettingsFromOps: any = null;
+    if (pendingOps.length > 0) {
+      const remaining: PendingSettingOp[] = [];
+      for (let i = 0; i < pendingOps.length; i += 1) {
+        const res = await executePendingSettingOp(pendingOps[i]);
+        if (res) {
+          latestSettingsFromOps = res;
+        } else {
+          remaining.push(...pendingOps.slice(i));
+          break;
+        }
+      }
+      writePendingSettingOps(remaining);
+      if (remaining.length > 0) {
+        // Still offline/failing — keep local state intact until flushed
+        return;
+      }
+    }
+
+    let settings = latestSettingsFromOps || (await aivenDatabase.getAppSettings());
     if (!settings) return;
 
     // One-time migration: push any previously added localStorage-only items
     // to PostgreSQL so every user and device receives them.
     try {
-      if (!localStorage.getItem('ali_settings_migrated_v1')) {
+      if (!localStorage.getItem('ali_settings_migrated_v2')) {
         const localCompanies: string[] = JSON.parse(localStorage.getItem('companyNames') || '[]');
         const defaultCompanySet = new Set(defaultCompanyNames.map(c => c.toUpperCase()));
         for (const comp of localCompanies) {
           const upper = String(comp || '').trim().toUpperCase();
-          if (upper && !defaultCompanySet.has(upper) && !settings.companies.some(c => c.toUpperCase() === upper)) {
+          if (upper && !defaultCompanySet.has(upper) && !settings.companies.some((c: string) => c.toUpperCase() === upper)) {
             const updated = await aivenDatabase.addCompanySetting(upper);
             if (updated) settings = updated;
           }
@@ -575,7 +651,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         const defaultLocSet = new Set(LOCATIONS.map(l => l.toUpperCase()));
         for (const loc of localLocs) {
           const upper = String(loc || '').trim().toUpperCase();
-          if (upper && !defaultLocSet.has(upper) && !settings.locations.some(l => l.toUpperCase() === upper)) {
+          if (upper && !defaultLocSet.has(upper) && !settings.locations.some((l: string) => l.toUpperCase() === upper)) {
             const updated = await aivenDatabase.addLocationSetting(upper);
             if (updated) settings = updated;
           }
@@ -585,7 +661,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
           JSON.parse(localStorage.getItem('customBanks') || '[]')
         );
         for (const bank of localBanks) {
-          if (!settings.customBanks.some(b => b.name.toUpperCase() === bank.name.toUpperCase())) {
+          if (!settings.customBanks.some((b: { name: string }) => b.name.toUpperCase() === bank.name.toUpperCase())) {
             const updated = await aivenDatabase.addBankSetting(bank.name, bank.logo);
             if (updated) settings = updated;
           }
@@ -595,19 +671,22 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         const defaultPeopleSet = new Set(DEFAULT_UDHAR_PEOPLE.map(p => p.name.toUpperCase()));
         for (const person of localPeople) {
           const upper = String(person?.name || '').trim().toUpperCase();
-          if (upper && !defaultPeopleSet.has(upper) && !settings.udharPeople.some(p => p.name.toUpperCase() === upper)) {
+          if (upper && !defaultPeopleSet.has(upper) && !settings.udharPeople.some((p: UdharPerson) => p.name.toUpperCase() === upper)) {
             const updated = await aivenDatabase.addUdharPersonSetting(upper, person.color);
             if (updated) settings = updated;
           }
         }
 
-        localStorage.setItem('ali_settings_migrated_v1', '1');
+        localStorage.setItem('ali_settings_migrated_v2', '1');
       }
     } catch (migrationErr) {
       console.warn('Settings migration note:', migrationErr);
     }
 
     applyServerSettings(settings);
+    } finally {
+      settingsSyncInProgressRef.current = false;
+    }
   }, [currentUser, applyServerSettings]);
 
   const allBankNames = useMemo(() => {
@@ -1967,35 +2046,47 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
   }, [flushPendingDeletes]);
 
 
+  const runSettingMutation = useCallback(async (op: PendingSettingOp) => {
+    pendingSettingsMutationsRef.current += 1;
+    try {
+      const settings = await executePendingSettingOp(op);
+      if (settings) {
+        applyServerSettings(settings);
+      } else {
+        enqueuePendingSettingOp(op);
+      }
+    } catch {
+      enqueuePendingSettingOp(op);
+    } finally {
+      pendingSettingsMutationsRef.current = Math.max(0, pendingSettingsMutationsRef.current - 1);
+    }
+  }, [applyServerSettings]);
+
   const addCompany = useCallback(async (companyName: string) => {
     const upper = companyName.trim().toUpperCase();
     if (!upper) return;
     setCompanyNames(prev => prev.includes(upper) ? prev : [...prev, upper].sort());
-    const settings = await aivenDatabase.addCompanySetting(upper);
-    if (settings) applyServerSettings(settings);
-  }, [applyServerSettings]);
+    await runSettingMutation({ kind: 'addCompany', name: upper });
+  }, [runSettingMutation]);
 
   const deleteCompany = useCallback(async (companyName: string) => {
     const upper = companyName.trim().toUpperCase();
     setCompanyNames(prev => prev.filter(c => c.toUpperCase() !== upper));
-    const settings = await aivenDatabase.deleteCompanySetting(upper);
-    if (settings) applyServerSettings(settings);
-  }, [applyServerSettings]);
+    await runSettingMutation({ kind: 'deleteCompany', name: upper });
+  }, [runSettingMutation]);
 
   const addLocation = useCallback(async (location: string) => {
     const upper = location.trim().toUpperCase();
     if (!upper) return;
     setLocations(prev => prev.includes(upper) ? prev : [...prev, upper].sort());
-    const settings = await aivenDatabase.addLocationSetting(upper);
-    if (settings) applyServerSettings(settings);
-  }, [applyServerSettings]);
+    await runSettingMutation({ kind: 'addLocation', name: upper });
+  }, [runSettingMutation]);
 
   const deleteLocation = useCallback(async (location: string) => {
     const upper = location.trim().toUpperCase();
     setLocations(prev => prev.filter(l => l.toUpperCase() !== upper));
-    const settings = await aivenDatabase.deleteLocationSetting(upper);
-    if (settings) applyServerSettings(settings);
-  }, [applyServerSettings]);
+    await runSettingMutation({ kind: 'deleteLocation', name: upper });
+  }, [runSettingMutation]);
 
   const addUdharPerson = useCallback(async (name: string) => {
     const upper = name.trim().toUpperCase();
@@ -2003,16 +2094,14 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     const colors = ['blue', 'orange', 'green', 'purple', 'indigo', 'rose'];
     const color = colors[udharPeople.length % colors.length];
     setUdharPeople(prev => prev.some(p => p.name.toUpperCase() === upper) ? prev : [...prev, { name: upper, color }]);
-    const settings = await aivenDatabase.addUdharPersonSetting(upper, color);
-    if (settings) applyServerSettings(settings);
-  }, [applyServerSettings, udharPeople.length]);
+    await runSettingMutation({ kind: 'addUdharPerson', name: upper, color });
+  }, [runSettingMutation, udharPeople.length]);
 
   const deleteUdharPerson = useCallback(async (name: string) => {
     const upper = name.trim().toUpperCase();
     setUdharPeople(prev => prev.filter(p => p.name.toUpperCase() !== upper));
-    const settings = await aivenDatabase.deleteUdharPersonSetting(upper);
-    if (settings) applyServerSettings(settings);
-  }, [applyServerSettings]);
+    await runSettingMutation({ kind: 'deleteUdharPerson', name: upper });
+  }, [runSettingMutation]);
 
 
   const clearLocalDB = useCallback(async () => {
@@ -2034,9 +2123,8 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       try { localStorage.setItem('customBanks', JSON.stringify(updated)); } catch {}
       return updated;
     });
-    const settings = await aivenDatabase.addBankSetting(normalized, resolvedLogo);
-    if (settings) applyServerSettings(settings);
-  }, [applyServerSettings]);
+    await runSettingMutation({ kind: 'addBank', name: normalized, logo: resolvedLogo });
+  }, [runSettingMutation]);
 
   const deleteBank = useCallback(async (name: string) => {
     const upper = name.trim().toUpperCase();
@@ -2045,9 +2133,8 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       try { localStorage.setItem('customBanks', JSON.stringify(updated)); } catch {}
       return updated;
     });
-    const settings = await aivenDatabase.deleteBankSetting(upper);
-    if (settings) applyServerSettings(settings);
-  }, [applyServerSettings]);
+    await runSettingMutation({ kind: 'deleteBank', name: upper });
+  }, [runSettingMutation]);
 
   const updateBank = useCallback(async (oldName: string, newName: string) => {
     const oldUpper = oldName.trim().toUpperCase();
@@ -2061,9 +2148,8 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     setAllTransactions(prev => prev.map(tx =>
       tx.bank && tx.bank.trim().toUpperCase() === oldUpper ? { ...tx, bank: newUpper } : tx
     ));
-    const settings = await aivenDatabase.updateBankSetting(oldUpper, newUpper);
-    if (settings) applyServerSettings(settings);
-  }, [applyServerSettings]);
+    await runSettingMutation({ kind: 'updateBank', oldName: oldUpper, newName: newUpper });
+  }, [runSettingMutation]);
 
   const value = {
     user: currentUser,

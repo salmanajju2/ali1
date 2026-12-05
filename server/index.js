@@ -13,7 +13,7 @@ const app = express();
 
 // 1. Middleware FIRST
 const allowedOrigins = new Set(
-  (process.env.ALLOWED_ORIGINS || 'https://ali-ltyt.onrender.com,http://localhost:5173,http://localhost:4173,capacitor://localhost,http://localhost')
+  (process.env.ALLOWED_ORIGINS || 'https://ali1-8qpe.onrender.com,https://ali-ltyt.onrender.com,http://localhost:5173,http://localhost:4173,capacitor://localhost,http://localhost')
     .split(',')
     .map(origin => origin.trim())
     .filter(Boolean)

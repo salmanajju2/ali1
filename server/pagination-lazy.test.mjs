@@ -1,6 +1,6 @@
 import assert from 'assert';
 
-const origin = process.env.ALI_API_ORIGIN || 'https://ali-ltyt.onrender.com';
+const origin = process.env.ALI_API_ORIGIN || 'https://ali1-8qpe.onrender.com';
 const testToken = process.env.TEST_FIREBASE_ID_TOKEN || '';
 const requestHeaders = testToken ? { Authorization: `Bearer ${testToken}` } : {};
 

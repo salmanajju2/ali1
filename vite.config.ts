@@ -18,18 +18,18 @@ export default defineConfig(({ mode }) => {
             // and Socket.IO traffic to the deployed Aiven-backed backend.
             proxy: {
                 '/api': {
-                    target: 'https://ali-ltyt.onrender.com',
+                    target: 'https://ali1-8qpe.onrender.com',
                     changeOrigin: true,
                     secure: true,
                 },
                 '/socket.io': {
-                    target: 'https://ali-ltyt.onrender.com',
+                    target: 'https://ali1-8qpe.onrender.com',
                     changeOrigin: true,
                     secure: true,
                     ws: true,
                 },
                 '/telegram': {
-                    target: 'https://ali-ltyt.onrender.com',
+                    target: 'https://ali1-8qpe.onrender.com',
                     changeOrigin: true,
                     secure: true,
                 },

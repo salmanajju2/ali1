@@ -4,13 +4,13 @@ import { HomeIcon } from './icons/HomeIcon';
 import { ChartBarIcon } from './icons/ChartBarIcon';
 import { BookOpenIcon } from './icons/BookOpenIcon';
 import { UserIcon } from './icons/UserIcon';
-import { DocumentArrowDownIcon } from './icons/DocumentArrowDownIcon';
+import { BankIcon } from './icons/BankIcon';
 
 const navItems = [
   { name: 'Home', path: '/', icon: HomeIcon },
   { name: 'History', path: '/history', icon: BookOpenIcon },
   { name: 'Summary', path: '/summary', icon: ChartBarIcon },
-  { name: 'CDM PDF', path: '/cdm-pdf', icon: DocumentArrowDownIcon },
+  { name: 'Accounts', path: '/accounts', icon: BankIcon },
   { name: 'Profile', path: '/profile', icon: UserIcon },
 ];
 
