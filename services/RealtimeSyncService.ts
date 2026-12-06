@@ -11,6 +11,8 @@ class RealtimeSyncService {
   private onStatusChange: ((connected: boolean) => void) | null = null;
   private disconnectedPollTimer: number | null = null;
   private readonly DISCONNECTED_POLL_MS = 5000;
+  private lastWakeUpAt = 0;
+  private readonly WAKE_UP_COOLDOWN_MS = 30000;
 
   private getSocketUrl() {
     // In a native APK the frontend runs under a local WebView origin. The
@@ -55,14 +57,25 @@ class RealtimeSyncService {
     callback(this.isSocketConnected());
   }
 
+  private wakeUpServer(socketUrl: string) {
+    const now = Date.now();
+    if (now - this.lastWakeUpAt < this.WAKE_UP_COOLDOWN_MS) return;
+    this.lastWakeUpAt = now;
+    fetch(`${socketUrl}/api/health`, { method: 'GET', credentials: 'omit' }).catch(() => {
+      // Ignore wake-up errors; this only warms the Render instance when idle.
+    });
+  }
+
   private async init() {
     if (this.isInitialized) return;
 
     const socketUrl = this.getSocketUrl();
     console.log(`Connecting to Socket Server at ${socketUrl}...`);
 
-    // Pre-warm Render server: Send a simple GET request to wake it up
-    fetch(socketUrl).catch(() => { /* ignore error, just waking up */ });
+    const hasSession = Boolean(getSessionToken());
+    if (hasSession) {
+      this.wakeUpServer(socketUrl);
+    }
 
     this.socket = io(socketUrl, {
       reconnection: true,
@@ -82,21 +95,18 @@ class RealtimeSyncService {
       forceNew: false,
       upgrade: true,
       rememberUpgrade: true,
-      autoConnect: true,
+      // Connect only once a user session exists so the login screen never spams Render/Cloudflare.
+      autoConnect: hasSession,
     });
 
-    // 💪 Optimized Render Cold-Start Mitigation:
-    // Periodic background intervals removed. Instead, trigger a lightweight health wake-up
-    // on user interaction, app foregrounding, or transaction mutation attempts.
-    const wakeUpServer = () => {
-      fetch(socketUrl, { method: 'GET', mode: 'no-cors' }).catch(() => { /* ignore */ });
+    const onWindowWakeUp = () => {
+      if (getSessionToken()) {
+        this.wakeUpServer(socketUrl);
+      }
     };
 
-    // Wake up server on initial init and window focus / touch
-    wakeUpServer();
     if (typeof window !== 'undefined') {
-      window.addEventListener('focus', wakeUpServer, { passive: true });
-      window.addEventListener('touchstart', wakeUpServer, { once: true, passive: true });
+      window.addEventListener('focus', onWindowWakeUp, { passive: true });
     }
 
     this.socket.on('connect', () => {

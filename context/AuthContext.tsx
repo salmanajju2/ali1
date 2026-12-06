@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   createUserWithEmailAndPassword,
   onIdTokenChanged,
@@ -11,6 +11,9 @@ import { API_ORIGIN } from '../services/apiConfig';
 import { firebaseAuth } from '../services/firebase';
 
 const TOKEN_STORAGE_KEY = 'ali_enterprises_firebase_id_token';
+const AUTH_HYDRATION_TIMEOUT_MS = 45000;
+const AUTH_HYDRATION_MAX_ATTEMPTS = 4;
+const inFlightHydrations = new Map<string, Promise<User>>();
 
 export interface User {
   uid: string;
@@ -74,6 +77,12 @@ const mapFirebaseError = (error: any): Error => {
   return new Error(messages[code] || error?.message || 'Login failed. Please try again.');
 };
 
+const createHttpError = (message: string, status: number): Error & { status?: number } => {
+  const err = new Error(message) as Error & { status?: number };
+  err.status = status;
+  return err;
+};
+
 const parseApiUser = async (response: Response): Promise<User> => {
   let payload: any = null;
   try {
@@ -82,25 +91,101 @@ const parseApiUser = async (response: Response): Promise<User> => {
     // Keep the status-based error below.
   }
   if (!response.ok || !payload?.user) {
-    throw new Error(payload?.error || `Authentication service failed (${response.status}).`);
+    if (response.status === 429 && !payload?.error) {
+      throw createHttpError(
+        'Server temporary rate-limit par hai (429). 10-15 second ruk kar dobara Sign In karein.',
+        429
+      );
+    }
+    throw createHttpError(
+      payload?.error || `Authentication service failed (${response.status}).`,
+      response.status
+    );
   }
   return payload.user as User;
 };
 
+const isTransientStatus = (status: number): boolean =>
+  status === 408 || status === 425 || status === 429 || status >= 500;
+
+const getRetryDelayMs = (response: Response, attempt: number): number => {
+  if (response.status === 429) {
+    const retryAfterSec = Number.parseInt(response.headers.get('Retry-After') || '', 10);
+    if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+      return Math.min(Math.max(retryAfterSec * 1000, 2000), 15000);
+    }
+    return 2500 * attempt;
+  }
+  return 1500 * attempt;
+};
+
+const performHydration = async (firebaseUser: FirebaseUser): Promise<User> => {
+  let forceRefreshNext = false;
+  let retried401 = false;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= AUTH_HYDRATION_MAX_ATTEMPTS; attempt += 1) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), AUTH_HYDRATION_TIMEOUT_MS);
+
+    try {
+      const token = await firebaseUser.getIdToken(forceRefreshNext);
+      forceRefreshNext = false;
+      if (!token) throw new Error('Firebase session token was not available.');
+      storeToken(token);
+
+      const response = await fetch(`${API_ORIGIN}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'omit',
+        signal: controller.signal,
+      });
+
+      if (response.status === 401 && !retried401) {
+        retried401 = true;
+        forceRefreshNext = true;
+        continue;
+      }
+
+      if (isTransientStatus(response.status) && attempt < AUTH_HYDRATION_MAX_ATTEMPTS) {
+        await new Promise(resolve => setTimeout(resolve, getRetryDelayMs(response, attempt)));
+        continue;
+      }
+
+      const user = await parseApiUser(response);
+      return {
+        uid: firebaseUser.uid,
+        email: firebaseUser.email,
+        displayName: firebaseUser.displayName || user.displayName,
+        isAdmin: Boolean(user.isAdmin),
+      };
+    } catch (error: any) {
+      lastError = error;
+      const isNetworkOrAbort = error?.name === 'AbortError' || error instanceof TypeError;
+      if (isNetworkOrAbort && attempt < AUTH_HYDRATION_MAX_ATTEMPTS) {
+        await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
+        continue;
+      }
+      if (isNetworkOrAbort) {
+        throw new Error('Server se connection nahi ho pa raha. Internet check karke dobara try karein.');
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('Authentication service temporarily unavailable.');
+};
+
 const hydrateBackendUser = async (firebaseUser: FirebaseUser): Promise<User> => {
-  const token = await refreshSessionToken();
-  if (!token) throw new Error('Firebase session token was not available.');
-  const response = await fetch(`${API_ORIGIN}/api/auth/me`, {
-    headers: { Authorization: `Bearer ${token}` },
-    credentials: 'omit',
+  const existing = inFlightHydrations.get(firebaseUser.uid);
+  if (existing) return existing;
+
+  const hydrationPromise = performHydration(firebaseUser).finally(() => {
+    inFlightHydrations.delete(firebaseUser.uid);
   });
-  const user = await parseApiUser(response);
-  return {
-    uid: firebaseUser.uid,
-    email: firebaseUser.email,
-    displayName: firebaseUser.displayName || user.displayName,
-    isAdmin: Boolean(user.isAdmin),
-  };
+  inFlightHydrations.set(firebaseUser.uid, hydrationPromise);
+  return hydrationPromise;
 };
 
 export const useAuth = () => {
@@ -112,6 +197,11 @@ export const useAuth = () => {
 export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
+  const currentUserRef = useRef<User | null>(null);
+
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
 
   useEffect(() => {
     const unsubscribe = onIdTokenChanged(firebaseAuth, async (firebaseUser) => {
@@ -124,10 +214,14 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       try {
         const user = await hydrateBackendUser(firebaseUser);
         setCurrentUser(user);
-      } catch (error) {
+      } catch (error: any) {
         console.error('Unable to hydrate backend Firebase user:', error);
-        storeToken(null);
-        setCurrentUser(null);
+        const isAuthRejection = error?.status === 401;
+        const sameSignedInUser = currentUserRef.current?.uid === firebaseUser.uid;
+        if (isAuthRejection || !sameSignedInUser) {
+          storeToken(null);
+          setCurrentUser(null);
+        }
       } finally {
         setLoading(false);
       }

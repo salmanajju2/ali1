@@ -5,6 +5,7 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig(({ mode }) => {
     const env = loadEnv(mode, '.', '');
+    const apiTarget = env.VITE_API_ORIGIN || 'https://ali1-8qpe.onrender.com';
     return {
         plugins: [react()],
         define: {
@@ -15,23 +16,23 @@ export default defineConfig(({ mode }) => {
             // Needed only for the temporary local test link exposed by the sandbox.
             allowedHosts: true,
             // Local test mode keeps the browser same-origin while forwarding API
-            // and Socket.IO traffic to the deployed Aiven-backed backend.
+            // and Socket.IO traffic to the configured backend (default: Render).
             proxy: {
                 '/api': {
-                    target: 'https://ali1-8qpe.onrender.com',
+                    target: apiTarget,
                     changeOrigin: true,
-                    secure: true,
+                    secure: apiTarget.startsWith('https://'),
                 },
                 '/socket.io': {
-                    target: 'https://ali1-8qpe.onrender.com',
+                    target: apiTarget,
                     changeOrigin: true,
-                    secure: true,
+                    secure: apiTarget.startsWith('https://'),
                     ws: true,
                 },
                 '/telegram': {
-                    target: 'https://ali1-8qpe.onrender.com',
+                    target: apiTarget,
                     changeOrigin: true,
-                    secure: true,
+                    secure: apiTarget.startsWith('https://'),
                 },
             },
         },

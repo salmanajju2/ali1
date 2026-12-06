@@ -80,4 +80,4 @@ function buildHistoryQuery(queryParams, selectFields) {
   };
 }
 
-module.exports = { buildHistoryQuery, parseHistoryDate, parseHistoryLimit };
+module.exports = { buildHistoryQuery, nextHistoryDate, parseHistoryDate, parseHistoryLimit };

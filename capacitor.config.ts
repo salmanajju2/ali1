@@ -5,8 +5,10 @@ const config: CapacitorConfig = {
   appName: 'ali-enterprises',
   webDir: 'dist',
   plugins: {
+    // Use WebView's native Chromium fetch stack instead of Java HttpURLConnection
+    // so Cloudflare/Render does not flag Android requests with 429 challenges.
     CapacitorHttp: {
-      enabled: true,
+      enabled: false,
     },
   },
   android: {

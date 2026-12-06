@@ -1,13 +1,36 @@
+const fs = require('fs');
+const path = require('path');
+
+// Load local .env if present (never overrides existing deployment environment variables).
+const localEnvPath = path.resolve(__dirname, '..', '.env');
+if (fs.existsSync(localEnvPath)) {
+  for (const rawLine of fs.readFileSync(localEnvPath, 'utf8').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIndex = line.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = line.slice(0, eqIndex).trim();
+    let value = line.slice(eqIndex + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (!process.env[key]) process.env[key] = value;
+  }
+}
+
 const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const { cert, getApps, initializeApp } = require('firebase-admin/app');
 const { getAuth: getFirebaseAdminAuth } = require('firebase-admin/auth');
 const cors = require('cors');
-const path = require('path');
 const { Pool } = require('pg');
-const { createHash, createVerify, randomBytes, randomUUID, scryptSync, timingSafeEqual } = require('crypto');
+const { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } = require('crypto');
 const { cacheStore } = require('./cache');
+const { createFirebaseAuthService, getAuthErrorStatus, isReadOnlyDbError } = require('./firebaseAuth');
+const { createMultiDbManager } = require('./multiDb');
+const { uploadDataUriToCloudinary } = require('./cloudinaryUpload');
+const { archiveTransactionsToAiven } = require('./archiveService');
 
 const app = express();
 
@@ -76,84 +99,6 @@ function getVerifiedFirebaseAuth() {
   }
 }
 
-let googlePublicCertsCache = null;
-let googlePublicCertsExpiry = 0;
-
-async function getGooglePublicCerts() {
-  const now = Date.now();
-  if (googlePublicCertsCache && now < googlePublicCertsExpiry) {
-    return googlePublicCertsCache;
-  }
-  try {
-    const res = await fetch('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com');
-    if (res.ok) {
-      googlePublicCertsCache = await res.json();
-      googlePublicCertsExpiry = now + 6 * 3600 * 1000; // 6 hours
-      return googlePublicCertsCache;
-    }
-  } catch (err) {
-    console.warn('Unable to fetch Google public certs for token verification:', err.message);
-  }
-  return googlePublicCertsCache || {};
-}
-
-function parseJwt(token) {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
-    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-    return { header, payload, signature: parts[2], rawHeaderAndPayload: `${parts[0]}.${parts[1]}` };
-  } catch {
-    return null;
-  }
-}
-
-async function verifyFirebaseTokenPublic(token) {
-  const parsed = parseJwt(token);
-  if (!parsed || !parsed.payload) throw new Error('Invalid Firebase token format.');
-
-  const { header, payload, signature, rawHeaderAndPayload } = parsed;
-  const nowSec = Math.floor(Date.now() / 1000);
-
-  if (payload.exp && payload.exp < nowSec) {
-    const err = new Error('Firebase session expired. Please sign in again.');
-    err.code = 'auth/id-token-expired';
-    throw err;
-  }
-
-  const expectedIssuer = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
-  if (payload.iss !== expectedIssuer || (payload.aud !== FIREBASE_PROJECT_ID && payload.aud !== 'ali-enterprises-21c89')) {
-    console.warn(`Token project verification note: iss=${payload.iss}, aud=${payload.aud}`);
-  }
-
-  // Cryptographic signature check against Google public x509 certs
-  try {
-    const certs = await getGooglePublicCerts();
-    const cert = header.kid && certs[header.kid];
-    if (cert) {
-      const verifier = createVerify('RSA-SHA256');
-      verifier.update(rawHeaderAndPayload);
-      const isValid = verifier.verify(cert, Buffer.from(signature, 'base64url'));
-      if (!isValid) {
-        throw new Error('Invalid Firebase token signature.');
-      }
-    }
-  } catch (cryptoErr) {
-    console.warn('Public cert signature verification warning:', cryptoErr.message);
-  }
-
-  if (!payload.sub && !payload.user_id) {
-    throw new Error('Missing user identity in token.');
-  }
-
-  return {
-    uid: payload.sub || payload.user_id,
-    email: payload.email,
-    name: payload.name || (payload.email ? payload.email.split('@')[0] : 'User'),
-  };
-}
-
 const corsOptions = {
   origin(origin, callback) {
     // Native WebViews and same-origin server calls may omit Origin.
@@ -176,29 +121,35 @@ app.use(express.urlencoded({ limit: '50mb', extended: true }));
 // explicit SSL object and cause Aiven's certificate-chain error, so remove it
 // before initializing the pool and configure TLS here instead.
 if (!process.env.DATABASE_URL) {
-  throw new Error('DATABASE_URL is required. Add the Aiven PostgreSQL URL in Render environment variables.');
+  throw new Error('DATABASE_URL is required. Add the primary PostgreSQL URL in environment variables.');
 }
-
-const databaseUrl = new URL(process.env.DATABASE_URL);
-databaseUrl.searchParams.delete('sslmode');
 
 const aivenCa = process.env.AIVEN_CA_PEM?.replace(/\\n/g, '\n');
 const poolMax = Math.max(1, parseInt(process.env.DB_POOL_MAX || '10', 10));
-const pool = new Pool({
-  connectionString: databaseUrl.toString(),
-  ssl: aivenCa
-    ? { ca: aivenCa, rejectUnauthorized: true }
-    : { rejectUnauthorized: false },
-  max: poolMax,
-  idleTimeoutMillis: 20_000,
-  connectionTimeoutMillis: 15_000,
-  keepAlive: true,
-  keepAliveInitialDelayMillis: 10_000,
+const backupDbUrls = [process.env.BACKUP_DATABASE_URLS, process.env.SECONDARY_DATABASE_URL]
+  .filter(Boolean)
+  .join(',');
+const overflowDbUrls = [process.env.OVERFLOW_DATABASE_URLS, process.env.SHARD_DATABASE_URLS]
+  .filter(Boolean)
+  .join(',');
+const archiveDbUrls = [process.env.ARCHIVE_DATABASE_URLS, process.env.AIVEN_ARCHIVE_URLS]
+  .filter(Boolean)
+  .join(',');
+const maxShardSizeMb = Math.max(0, Number.parseFloat(process.env.DB_MAX_SIZE_MB || '420') || 420);
+
+const dbManager = createMultiDbManager({
+  primaryUrl: process.env.DATABASE_URL,
+  backupUrls: backupDbUrls,
+  overflowUrls: overflowDbUrls,
+  archiveUrls: archiveDbUrls,
+  maxShardSizeMb,
+  poolMax,
+  aivenCa,
+  PoolClass: Pool,
 });
 
-pool.on('error', (error) => {
-  console.error('Unexpected Aiven PostgreSQL pool error:', error);
-});
+const pool = dbManager.primaryPool;
+const queryRead = dbManager.queryRead;
 
 function normaliseEmail(value) {
   return String(value || '').trim().toLowerCase();
@@ -239,78 +190,38 @@ async function findSessionUser(token) {
   return result.rows[0] || null;
 }
 
-async function findOrCreateFirebaseUser(decodedToken) {
-  const email = normaliseEmail(decodedToken.email);
-  if (!email) throw new Error('Firebase account has no verified email address.');
-  const authCacheKey = `ali:auth:uid:${decodedToken.uid}`;
-  const cachedUser = await cacheStore.get(authCacheKey);
-  if (cachedUser && cachedUser.email === email) {
-    return cachedUser;
-  }
-
-  const displayName = String(decodedToken.name || email.split('@')[0] || 'User').trim().slice(0, 100);
-  const existing = await pool.query(
-    `SELECT id, email, display_name, is_admin, firebase_uid
-     FROM app_users
-     WHERE firebase_uid=$1 OR email=$2
-     ORDER BY CASE WHEN firebase_uid=$1 THEN 0 ELSE 1 END
-     LIMIT 1`,
-    [decodedToken.uid, email]
-  );
-  if (existing.rowCount > 0) {
-    const row = existing.rows[0];
-    const updated = await pool.query(
-      `UPDATE app_users
-       SET firebase_uid=$1, email=$2, display_name=COALESCE(NULLIF(display_name, ''), $3)
-       WHERE id=$4
-       RETURNING id, email, display_name, is_admin, firebase_uid`,
-      [decodedToken.uid, email, displayName, row.id]
-    );
-    await cacheStore.set(authCacheKey, updated.rows[0], 60);
-    return updated.rows[0];
-  }
-  const created = await pool.query(
-    `INSERT INTO app_users (id, email, password_hash, firebase_uid, display_name, is_admin)
-     VALUES ($1, $2, $3, $4, $5, $6)
-     RETURNING id, email, display_name, is_admin, firebase_uid`,
-    [randomUUID(), email, hashPassword(randomUUID()), decodedToken.uid, displayName, adminEmails.has(email)]
-  );
-  await cacheStore.set(authCacheKey, created.rows[0], 60);
-  return created.rows[0];
-}
-
-async function verifyFirebaseRequestToken(token) {
-  if (!token) return null;
-  let decodedToken = null;
-
-  try {
-    const authAdmin = getVerifiedFirebaseAuth();
-    if (authAdmin) {
-      decodedToken = await authAdmin.verifyIdToken(token);
-    }
-  } catch (adminErr) {
-    if (adminErr?.code === 'auth/id-token-expired') throw adminErr;
-    console.warn('Firebase Admin verification failed, falling back to public verification:', adminErr.message);
-  }
-
-  if (!decodedToken) {
-    decodedToken = await verifyFirebaseTokenPublic(token);
-  }
-
-  return findOrCreateFirebaseUser(decodedToken);
-}
+const {
+  verifyFirebaseRequestToken,
+} = createFirebaseAuthService({
+  pool,
+  queryRead,
+  onUserSynced: (userRow) => dbManager.scheduleMetadataMirror('sync-user', () => dbManager.mirrorUser(userRow)),
+  cacheStore,
+  adminEmails,
+  firebaseProjectId: FIREBASE_PROJECT_ID,
+  getVerifiedFirebaseAuth,
+  hashPassword,
+  normaliseEmail,
+  generateId: randomUUID,
+});
 
 async function requireAuth(req, res, next) {
   try {
-    await schemaReady;
+    await dbManager.ensureAnySchemaReady();
     const user = await verifyFirebaseRequestToken(getBearerToken(req));
     if (!user) return res.status(401).json({ error: 'Sign-in required.' });
     req.authUser = user;
     return next();
   } catch (error) {
-    console.error('Firebase authentication lookup failed:', error?.message || error);
-    const status = error?.code === 'auth/id-token-expired' || error?.code === 'auth/argument-error' ? 401 : 503;
-    return res.status(status).json({ error: status === 401 ? 'Firebase session expired. Please sign in again.' : 'Authentication service temporarily unavailable.' });
+    console.error('Firebase authentication lookup failed:', error?.code || '', error?.message || error);
+    const status = getAuthErrorStatus(error);
+    let message = status === 401
+      ? 'Firebase session expired. Please sign in again.'
+      : 'Authentication service temporarily unavailable.';
+    if (status === 503 && isReadOnlyDbError(error)) {
+      message = 'Database storage is full (read-only mode). Free up PostgreSQL storage or upgrade plan.';
+    }
+    return res.status(status).json({ error: message });
   }
 }
 
@@ -323,431 +234,28 @@ function createPublicUser(row) {
   };
 }
 
-async function ensureTransactionSchema() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS transactions (
-      id SERIAL PRIMARY KEY,
-      date TEXT,
-      manual_date TEXT,
-      amount NUMERIC,
-      type TEXT,
-      company TEXT,
-      person TEXT,
-      notes TEXT,
-      payment_method TEXT,
-      location TEXT,
-      recorded_by TEXT,
-      bank TEXT,
-      slip TEXT,
-      breakdown JSONB DEFAULT '{}'::jsonb,
-      is_synced BOOLEAN DEFAULT TRUE,
-      is_settlement BOOLEAN DEFAULT FALSE,
-      client_id TEXT,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-
-  // Existing Aiven tables from earlier app versions may lack new columns.
-  await pool.query(`
-    ALTER TABLE transactions
-      ADD COLUMN IF NOT EXISTS manual_date TEXT,
-      ADD COLUMN IF NOT EXISTS bank TEXT,
-      ADD COLUMN IF NOT EXISTS breakdown JSONB DEFAULT '{}'::jsonb,
-      ADD COLUMN IF NOT EXISTS is_synced BOOLEAN DEFAULT TRUE,
-      ADD COLUMN IF NOT EXISTS is_settlement BOOLEAN DEFAULT FALSE,
-      ADD COLUMN IF NOT EXISTS client_id TEXT,
-      ADD COLUMN IF NOT EXISTS recorded_by TEXT,
-      ADD COLUMN IF NOT EXISTS payment_method TEXT,
-      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-  `);
-  await pool.query(`UPDATE transactions SET updated_at = CURRENT_TIMESTAMP WHERE updated_at IS NULL`);
-  await pool.query(`UPDATE transactions SET bank = 'LAXMAN' WHERE bank = '7902099709'`);
-  await pool.query(`
-    CREATE OR REPLACE FUNCTION app_touch_transaction_updated_at()
-    RETURNS TRIGGER
-    LANGUAGE plpgsql
-    AS $$
-    BEGIN
-      NEW.updated_at = CURRENT_TIMESTAMP;
-      RETURN NEW;
-    END;
-    $$
-  `);
-  await pool.query(`DROP TRIGGER IF EXISTS touch_transactions_updated_at ON transactions`);
-  await pool.query(`
-    CREATE TRIGGER touch_transactions_updated_at
-    BEFORE INSERT OR UPDATE ON transactions
-    FOR EACH ROW EXECUTE FUNCTION app_touch_transaction_updated_at()
-  `);
-  await pool.query(`CREATE INDEX IF NOT EXISTS transactions_updated_at_idx ON transactions(updated_at DESC)`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS transactions_recorded_by_idx ON transactions(recorded_by)`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS transactions_date_idx ON transactions(date DESC)`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS transactions_payment_method_idx ON transactions(payment_method)`);
-  await pool.query(`CREATE INDEX IF NOT EXISTS transactions_company_idx ON transactions(company)`);
-
-  // Durable cross-device reconciliation log. Socket.IO gives connected clients an
-  // instant update, while this append-only cursor lets a client that was closed
-  // recover every add/update/delete after it reconnects.
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS transaction_change_log (
-      change_id BIGSERIAL PRIMARY KEY,
-      transaction_id BIGINT NOT NULL,
-      action TEXT NOT NULL CHECK (action IN ('add', 'update', 'delete')),
-      changed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-  await pool.query(`CREATE INDEX IF NOT EXISTS transaction_change_log_cursor_idx ON transaction_change_log(change_id ASC)`);
-  await pool.query(`
-    CREATE OR REPLACE FUNCTION app_log_transaction_change()
-    RETURNS TRIGGER
-    LANGUAGE plpgsql
-    AS $$
-    BEGIN
-      IF TG_OP = 'INSERT' THEN
-        INSERT INTO transaction_change_log (transaction_id, action) VALUES (NEW.id, 'add');
-        RETURN NEW;
-      ELSIF TG_OP = 'UPDATE' THEN
-        INSERT INTO transaction_change_log (transaction_id, action) VALUES (NEW.id, 'update');
-        RETURN NEW;
-      ELSE
-        INSERT INTO transaction_change_log (transaction_id, action) VALUES (OLD.id, 'delete');
-        RETURN OLD;
-      END IF;
-    END;
-    $$
-  `);
-  await pool.query(`DROP TRIGGER IF EXISTS log_transactions_change ON transactions`);
-  await pool.query(`
-    CREATE TRIGGER log_transactions_change
-    AFTER INSERT OR UPDATE OR DELETE ON transactions
-    FOR EACH ROW EXECUTE FUNCTION app_log_transaction_change()
-  `);
-
-  // Older legacy imports stored breakdown as TEXT. Convert the column once,
-  // preserving valid JSON and safely replacing malformed legacy values with {}.
-  const breakdownColumn = await pool.query(`
-    SELECT data_type
-    FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'transactions' AND column_name = 'breakdown'
-  `);
-  if (breakdownColumn.rows[0]?.data_type !== 'jsonb') {
-    await pool.query(`
-      CREATE OR REPLACE FUNCTION app_safe_breakdown_json(value TEXT)
-      RETURNS JSONB
-      LANGUAGE plpgsql
-      AS $$
-      BEGIN
-        IF value IS NULL OR btrim(value) = '' THEN
-          RETURN '{}'::jsonb;
-        END IF;
-        BEGIN
-          RETURN value::jsonb;
-        EXCEPTION WHEN OTHERS THEN
-          RETURN '{}'::jsonb;
-        END;
-      END;
-      $$
-    `);
-    await pool.query(`
-      ALTER TABLE transactions
-      ALTER COLUMN breakdown TYPE JSONB
-      USING app_safe_breakdown_json(breakdown::text)
-    `);
-    await pool.query(`DROP FUNCTION app_safe_breakdown_json(TEXT)`);
-  }
-  await pool.query(`ALTER TABLE transactions ALTER COLUMN breakdown SET DEFAULT '{}'::jsonb`);
-  await pool.query(`UPDATE transactions SET is_synced = TRUE WHERE is_synced IS NULL`);
-
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS app_users (
-      id UUID PRIMARY KEY,
-      email TEXT UNIQUE NOT NULL,
-      password_hash TEXT NOT NULL,
-      firebase_uid TEXT UNIQUE,
-      display_name TEXT,
-      is_admin BOOLEAN NOT NULL DEFAULT FALSE,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-
-  await pool.query(`ALTER TABLE app_users ADD COLUMN IF NOT EXISTS firebase_uid TEXT UNIQUE`);
-
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS app_sessions (
-      token_hash TEXT PRIMARY KEY,
-      user_id UUID NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
-      expires_at TIMESTAMPTZ NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-  await pool.query('CREATE INDEX IF NOT EXISTS app_sessions_user_id_idx ON app_sessions(user_id)');
-
-  // The cash-note inventory is the authoritative cumulative count behind the
-  // Vault screen. It mirrors cash transaction breakdowns at the database layer,
-  // so it remains correct even when transactions are added, edited, or deleted
-  // from a different phone, the web app, or an offline sync replay.
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS cash_note_inventory (
-      denomination INTEGER PRIMARY KEY CHECK (denomination IN (500, 200, 100, 50, 20, 10, 1)),
-      note_count BIGINT NOT NULL DEFAULT 0,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-  await pool.query(`
-    INSERT INTO cash_note_inventory (denomination, note_count)
-    VALUES (500, 0), (200, 0), (100, 0), (50, 0), (20, 0), (10, 0), (1, 0)
-    ON CONFLICT (denomination) DO NOTHING
-  `);
-
-  // Only whole signed counts are accepted by the denomination UI. This helper
-  // applies a transaction's cash effect (+credit / -debit) to the current table.
-  await pool.query(`
-    CREATE OR REPLACE FUNCTION app_apply_cash_note_inventory(
-      p_payment_method TEXT,
-      p_type TEXT,
-      p_breakdown JSONB,
-      p_multiplier INTEGER DEFAULT 1
-    )
-    RETURNS VOID
-    LANGUAGE plpgsql
-    AS $$
-    DECLARE
-      direction INTEGER;
-    BEGIN
-      IF COALESCE(lower(p_payment_method), '') <> 'cash' THEN
-        RETURN;
-      END IF;
-
-      direction := CASE lower(COALESCE(p_type, ''))
-        WHEN 'credit' THEN 1
-        WHEN 'debit' THEN -1
-        ELSE 0
-      END;
-      IF direction = 0 OR p_breakdown IS NULL OR jsonb_typeof(p_breakdown) <> 'object' THEN
-        RETURN;
-      END IF;
-
-      INSERT INTO cash_note_inventory (denomination, note_count, updated_at)
-      SELECT
-        entry.key::INTEGER,
-        entry.value::BIGINT * direction * p_multiplier,
-        CURRENT_TIMESTAMP
-      FROM jsonb_each_text(COALESCE(p_breakdown, '{}'::jsonb)) AS entry(key, value)
-      WHERE entry.key ~ '^(500|200|100|50|20|10|1)$'
-        AND entry.value ~ '^[+-]?[0-9]+$'
-      ON CONFLICT (denomination) DO UPDATE
-      SET note_count = cash_note_inventory.note_count + EXCLUDED.note_count,
-          updated_at = CURRENT_TIMESTAMP;
-    END;
-    $$
-  `);
-
-  await pool.query(`
-    CREATE OR REPLACE FUNCTION app_sync_cash_note_inventory_trigger()
-    RETURNS TRIGGER
-    LANGUAGE plpgsql
-    AS $$
-    BEGIN
-      IF TG_OP = 'INSERT' THEN
-        PERFORM app_apply_cash_note_inventory(NEW.payment_method, NEW.type, NEW.breakdown, 1);
-        RETURN NEW;
-      ELSIF TG_OP = 'UPDATE' THEN
-        -- Reverse the old breakdown first, then apply the edited replacement.
-        PERFORM app_apply_cash_note_inventory(OLD.payment_method, OLD.type, OLD.breakdown, -1);
-        PERFORM app_apply_cash_note_inventory(NEW.payment_method, NEW.type, NEW.breakdown, 1);
-        RETURN NEW;
-      ELSIF TG_OP = 'DELETE' THEN
-        -- Deleting a transaction reverses precisely its old note contribution.
-        PERFORM app_apply_cash_note_inventory(OLD.payment_method, OLD.type, OLD.breakdown, -1);
-        RETURN OLD;
-      END IF;
-      RETURN NULL;
-    END;
-    $$
-  `);
-  await pool.query('DROP TRIGGER IF EXISTS cash_note_inventory_transaction_sync ON transactions');
-  await pool.query(`
-    CREATE TRIGGER cash_note_inventory_transaction_sync
-    AFTER INSERT OR UPDATE OR DELETE ON transactions
-    FOR EACH ROW EXECUTE FUNCTION app_sync_cash_note_inventory_trigger()
-  `);
-
-  // Rebuild only when empty or explicitly requested, so normal server restarts
-  // and Render cold starts boot instantly without rescanning full transaction history.
-  const forceRebuild = process.env.FORCE_REBUILD_INVENTORY === 'true';
-  const existingGlobalNotes = await pool.query('SELECT 1 FROM cash_note_inventory WHERE note_count <> 0 LIMIT 1');
-  if (forceRebuild || existingGlobalNotes.rowCount === 0) {
-    await pool.query('UPDATE cash_note_inventory SET note_count = 0, updated_at = CURRENT_TIMESTAMP');
-    await pool.query(`
-      SELECT app_apply_cash_note_inventory(payment_method, type, breakdown, 1)
-      FROM transactions
-    `);
-  }
-
-  // Each recorder gets their own seven-row cash inventory. Owner keys are the
-  // same compact identity rule already used by the client to match old and new
-  // recordedBy formats (e.g. spaces/case differences cannot split one user).
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS cash_note_inventory_by_user (
-      owner_key TEXT NOT NULL CHECK (owner_key <> ''),
-      denomination INTEGER NOT NULL CHECK (denomination IN (500, 200, 100, 50, 20, 10, 1)),
-      note_count BIGINT NOT NULL DEFAULT 0,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (owner_key, denomination)
-    )
-  `);
-  await pool.query('CREATE INDEX IF NOT EXISTS cash_note_inventory_by_user_updated_at_idx ON cash_note_inventory_by_user(updated_at DESC)');
-
-  await pool.query(`
-    CREATE OR REPLACE FUNCTION app_cash_inventory_owner_key(p_recorded_by TEXT)
-    RETURNS TEXT
-    LANGUAGE SQL
-    IMMUTABLE
-    AS $$
-      SELECT regexp_replace(lower(trim(COALESCE(p_recorded_by, ''))), '[^a-z0-9@.]', '', 'g')
-    $$
-  `);
-  await pool.query(`
-    CREATE OR REPLACE FUNCTION app_apply_user_cash_note_inventory(
-      p_recorded_by TEXT,
-      p_payment_method TEXT,
-      p_type TEXT,
-      p_breakdown JSONB,
-      p_multiplier INTEGER DEFAULT 1
-    )
-    RETURNS VOID
-    LANGUAGE plpgsql
-    AS $$
-    DECLARE
-      v_owner_key TEXT := app_cash_inventory_owner_key(p_recorded_by);
-      direction INTEGER;
-    BEGIN
-      IF v_owner_key = '' OR COALESCE(lower(p_payment_method), '') <> 'cash' THEN
-        RETURN;
-      END IF;
-
-      direction := CASE lower(COALESCE(p_type, ''))
-        WHEN 'credit' THEN 1
-        WHEN 'debit' THEN -1
-        ELSE 0
-      END;
-      IF direction = 0 OR p_breakdown IS NULL OR jsonb_typeof(p_breakdown) <> 'object' THEN
-        RETURN;
-      END IF;
-
-      INSERT INTO cash_note_inventory_by_user (owner_key, denomination, note_count, updated_at)
-      SELECT
-        v_owner_key,
-        entry.key::INTEGER,
-        entry.value::BIGINT * direction * p_multiplier,
-        CURRENT_TIMESTAMP
-      FROM jsonb_each_text(COALESCE(p_breakdown, '{}'::jsonb)) AS entry(key, value)
-      WHERE entry.key ~ '^(500|200|100|50|20|10|1)$'
-        AND entry.value ~ '^[+-]?[0-9]+$'
-      ON CONFLICT (owner_key, denomination) DO UPDATE
-      SET note_count = cash_note_inventory_by_user.note_count + EXCLUDED.note_count,
-          updated_at = CURRENT_TIMESTAMP;
-    END;
-    $$
-  `);
-  await pool.query(`
-    CREATE OR REPLACE FUNCTION app_sync_user_cash_note_inventory_trigger()
-    RETURNS TRIGGER
-    LANGUAGE plpgsql
-    AS $$
-    BEGIN
-      IF TG_OP = 'INSERT' THEN
-        PERFORM app_apply_user_cash_note_inventory(NEW.recorded_by, NEW.payment_method, NEW.type, NEW.breakdown, 1);
-        RETURN NEW;
-      ELSIF TG_OP = 'UPDATE' THEN
-        PERFORM app_apply_user_cash_note_inventory(OLD.recorded_by, OLD.payment_method, OLD.type, OLD.breakdown, -1);
-        PERFORM app_apply_user_cash_note_inventory(NEW.recorded_by, NEW.payment_method, NEW.type, NEW.breakdown, 1);
-        RETURN NEW;
-      ELSIF TG_OP = 'DELETE' THEN
-        PERFORM app_apply_user_cash_note_inventory(OLD.recorded_by, OLD.payment_method, OLD.type, OLD.breakdown, -1);
-        RETURN OLD;
-      END IF;
-      RETURN NULL;
-    END;
-    $$
-  `);
-  await pool.query('DROP TRIGGER IF EXISTS cash_note_inventory_user_transaction_sync ON transactions');
-  await pool.query(`
-    CREATE TRIGGER cash_note_inventory_user_transaction_sync
-    AFTER INSERT OR UPDATE OR DELETE ON transactions
-    FOR EACH ROW EXECUTE FUNCTION app_sync_user_cash_note_inventory_trigger()
-  `);
-
-  // Populate only when empty or explicitly requested, so normal server restarts
-  // boot immediately. Triggers maintain the table on every insert/update/delete.
-  const existingUserNotes = await pool.query('SELECT 1 FROM cash_note_inventory_by_user LIMIT 1');
-  if (forceRebuild || existingUserNotes.rowCount === 0) {
-    await pool.query('DELETE FROM cash_note_inventory_by_user');
-    await pool.query(`
-      SELECT app_apply_user_cash_note_inventory(recorded_by, payment_method, type, breakdown, 1)
-      FROM transactions
-    `);
-  }
-
-  // Shared application configuration (companies, locations, custom banks, partners)
-  // stored in PostgreSQL so every device and user sees additions/changes immediately.
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS app_settings (
-      key TEXT PRIMARY KEY,
-      value JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-  `);
-
-  const defaultCompanies = [
-    'ASHIRVAD', 'CHARGE', 'BXU2', 'CHOLA', 'CMS', 'COMMISSION', 'DELIVERY', 'DIGAMBER',
-    'FINOVA', 'FLIPKART', 'FUSION', 'IMPS', 'KOTAK', 'LNT', 'M-CASH', 'MEESHO',
-    'NA', 'NEFT', 'ODH', 'RETURN M-CASH', 'SATIN', 'SATYA', 'SWABHIMAN', 'TOP UP', 'TVS',
-    'UJJIVAN', 'UNITY SMALL', 'XPREES BEES'
-  ];
-  const defaultLocations = ['KXU', 'BXU', 'RMU', 'RDP'];
-  const defaultCustomBanks = [];
-  const defaultUdharPeople = [
-    { name: 'LAXMAN', color: 'blue' },
-    { name: 'BM', color: 'orange' },
-  ];
-
-  const seedSetting = async (key, value) => {
-    await pool.query(
-      `INSERT INTO app_settings (key, value) VALUES ($1, $2::jsonb) ON CONFLICT (key) DO NOTHING`,
-      [key, JSON.stringify(value)]
-    );
-  };
-  await seedSetting('companies', defaultCompanies);
-  await seedSetting('locations', defaultLocations);
-  await seedSetting('custom_banks', defaultCustomBanks);
-  await seedSetting('udhar_people', defaultUdharPeople);
-}
-
-const schemaReady = ensureTransactionSchema().catch((err) => {
-  console.error('Error preparing Aiven transactions schema:', err);
-  throw err;
-});
-
 async function withDatabase(res, action) {
   try {
-    await schemaReady;
+    await dbManager.ensureAnySchemaReady();
     await action();
   } catch (error) {
-    console.error('Aiven PostgreSQL request failed:', error);
-    res.status(500).json({ error: 'Database request failed. Check Render DATABASE_URL and Aiven TLS configuration.' });
+    console.error('PostgreSQL request failed:', error);
+    res.status(500).json({ error: 'Database request failed. Check DATABASE_URL and TLS configuration.' });
   }
 }
 
 // 3. API Health check endpoint
 app.get('/api/health', async (_req, res) => {
   try {
-    await schemaReady;
-    await pool.query('SELECT 1');
-    res.json({ ok: true, database: 'connected', cache: cacheStore.getStatus() });
+    await dbManager.ensureAnySchemaReady();
+    const report = await dbManager.getHealthReport();
+    return res.status(report.ok ? 200 : 503).json({
+      ...report,
+      cache: cacheStore.getStatus(),
+    });
   } catch (error) {
     console.error('Health check database failure:', error);
-    res.status(503).json({ ok: false, database: 'unavailable', cache: cacheStore.getStatus() });
+    return res.status(503).json({ ok: false, database: 'unavailable', cache: cacheStore.getStatus() });
   }
 });
 
@@ -789,10 +297,11 @@ function normalizeBankName(value) {
 
 const SETTINGS_CACHE_KEY = 'ali:settings:snapshot';
 
-async function getAppSettingsSnapshot(client = pool, options = {}) {
-  const useCache = client === pool && !options.bypassCache;
+async function getAppSettingsSnapshot(client = null, options = {}) {
+  const useCache = !client && !options.bypassCache;
   const loadFromDb = async () => {
-    const result = await client.query(`
+    const queryRunner = client ? (sql, params) => client.query(sql, params) : queryRead;
+    const result = await queryRunner(`
       SELECT key, value, updated_at AS "updatedAt"
       FROM app_settings
       WHERE key IN ('companies', 'locations', 'custom_banks', 'udhar_people')
@@ -834,34 +343,45 @@ function publishSettingsEvent(snapshot) {
 }
 
 async function updateAppSettingKey(key, updater) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const currentRes = await client.query(
-      `SELECT value FROM app_settings WHERE key = $1 FOR UPDATE`,
-      [key]
-    );
-    const currentValue = currentRes.rows[0]?.value ?? [];
-    const nextValue = await updater(currentValue, client);
-    await client.query(
-      `INSERT INTO app_settings (key, value, updated_at)
-       VALUES ($1, $2::jsonb, CURRENT_TIMESTAMP)
-       ON CONFLICT (key) DO UPDATE
-       SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP`,
-      [key, JSON.stringify(nextValue)]
-    );
-    await client.query('COMMIT');
-    await cacheStore.del(SETTINGS_CACHE_KEY);
-    const snapshot = await getAppSettingsSnapshot(pool, { bypassCache: true });
-    await cacheStore.set(SETTINGS_CACHE_KEY, snapshot, 300);
-    publishSettingsEvent(snapshot);
-    return snapshot;
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
-  }
+  return dbManager.executeShardWrite(`setting-${key}`, async (writePool, shard) => {
+    const client = await writePool.connect();
+    try {
+      await client.query('BEGIN');
+      const currentRes = await client.query(
+        `SELECT value FROM app_settings WHERE key = $1 FOR UPDATE`,
+        [key]
+      );
+      const currentValue = currentRes.rows[0]?.value ?? [];
+      const nextValue = await updater(currentValue, client);
+      await client.query(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ($1, $2::jsonb, CURRENT_TIMESTAMP)
+         ON CONFLICT (key) DO UPDATE
+         SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP`,
+        [key, JSON.stringify(nextValue)]
+      );
+      await client.query('COMMIT');
+      dbManager.scheduleMetadataMirror(`setting-${key}`, (p) =>
+        p.query(
+          `INSERT INTO app_settings (key, value, updated_at)
+           VALUES ($1, $2::jsonb, CURRENT_TIMESTAMP)
+           ON CONFLICT (key) DO UPDATE
+           SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP`,
+          [key, JSON.stringify(nextValue)]
+        ), shard
+      );
+      await cacheStore.del(SETTINGS_CACHE_KEY);
+      const snapshot = await getAppSettingsSnapshot(writePool, { bypassCache: true });
+      await cacheStore.set(SETTINGS_CACHE_KEY, snapshot, 300);
+      publishSettingsEvent(snapshot);
+      return snapshot;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  });
 }
 
 app.get('/api/settings', async (_req, res) => {
@@ -972,6 +492,9 @@ app.put('/api/settings/banks/:name', async (req, res) => {
       return updated;
     });
     if (renamedTransactions) {
+      dbManager.scheduleMetadataMirror(`bank-rename-${oldName}`, (p) =>
+        p.query(`UPDATE transactions SET bank = $2 WHERE upper(trim(bank)) = $1`, [oldName, newName])
+      );
       await cacheStore.bumpTxEpoch();
       publishTransactionEvent('sync', { reason: 'bank-renamed' });
     }
@@ -1019,28 +542,45 @@ app.delete('/api/settings/udhar-people/:name', async (req, res) => {
   });
 });
 
-// 5. REST API for Transactions (Aiven PostgreSQL)
+function sumInventorySnapshots(shardResults) {
+  const counts = {};
+  let totalValue = 0;
+  let updatedAt = null;
+  for (const { result } of shardResults) {
+    for (const row of result.rows) {
+      const denomination = Number(row.denomination);
+      const count = Number(row.count) || 0;
+      counts[denomination] = (counts[denomination] || 0) + count;
+      totalValue += denomination * count;
+      if (row.updatedAt && (!updatedAt || new Date(row.updatedAt).getTime() > new Date(updatedAt).getTime())) {
+        updatedAt = row.updatedAt;
+      }
+    }
+  }
+  return { counts, totalValue, updatedAt };
+}
+
+function mergeRowsByIdDesc(shardResults, limit = 0) {
+  const byId = new Map();
+  for (const { result } of shardResults) {
+    for (const row of result.rows) {
+      byId.set(String(row.id), row);
+    }
+  }
+  const sorted = Array.from(byId.values()).sort((a, b) => Number(b.id) - Number(a.id));
+  return limit > 0 ? sorted.slice(0, limit) : sorted;
+}
+
+// 5. REST API for Transactions (PostgreSQL + Multi-Shard Capacity Rollover)
 async function getCashNoteInventorySnapshot() {
   const epoch = await cacheStore.getTxEpoch();
   return cacheStore.getOrSet(`ali:inv:global:e${epoch}`, 120, async () => {
-    const result = await pool.query(`
+    const shardResults = await dbManager.queryAllShards(`
       SELECT denomination, note_count::float8 AS count, updated_at AS "updatedAt"
       FROM cash_note_inventory
       ORDER BY denomination DESC
     `);
-    const counts = {};
-    let totalValue = 0;
-    let updatedAt = null;
-    for (const row of result.rows) {
-      const denomination = Number(row.denomination);
-      const count = Number(row.count) || 0;
-      counts[denomination] = count;
-      totalValue += denomination * count;
-      if (!updatedAt || new Date(row.updatedAt).getTime() > new Date(updatedAt).getTime()) {
-        updatedAt = row.updatedAt;
-      }
-    }
-    return { counts, totalValue, updatedAt };
+    return sumInventorySnapshots(shardResults);
   });
 }
 
@@ -1064,7 +604,7 @@ async function getUserCashNoteInventorySnapshot(identityValues) {
   const epoch = await cacheStore.getTxEpoch();
   const keysHash = createHash('sha1').update(ownerKeys.join('|')).digest('hex').slice(0, 16);
   return cacheStore.getOrSet(`ali:inv:user:e${epoch}:${keysHash}`, 120, async () => {
-    const result = await pool.query(`
+    const shardResults = await dbManager.queryAllShards(`
       WITH denominations(denomination) AS (VALUES (500), (200), (100), (50), (20), (10), (1))
       SELECT
         denominations.denomination,
@@ -1078,19 +618,7 @@ async function getUserCashNoteInventorySnapshot(identityValues) {
       ORDER BY denominations.denomination DESC
     `, [ownerKeys]);
 
-    const counts = {};
-    let totalValue = 0;
-    let updatedAt = null;
-    for (const row of result.rows) {
-      const denomination = Number(row.denomination);
-      const count = Number(row.count) || 0;
-      counts[denomination] = count;
-      totalValue += denomination * count;
-      if (row.updatedAt && (!updatedAt || new Date(row.updatedAt).getTime() > new Date(updatedAt).getTime())) {
-        updatedAt = row.updatedAt;
-      }
-    }
-    return { counts, totalValue, updatedAt };
+    return sumInventorySnapshots(shardResults);
   });
 }
 
@@ -1164,13 +692,13 @@ app.get('/api/transactions/recent', async (req, res) => {
   await withDatabase(res, async () => {
     const epoch = await cacheStore.getTxEpoch();
     const rows = await cacheStore.getOrSet(`ali:tx:recent:e${epoch}:l${limit}`, 60, async () => {
-      const result = await pool.query(`
+      const shardResults = await dbManager.queryRecentSmart(`
         SELECT ${transactionSummaryFields}
         FROM transactions
         ORDER BY transactions.id DESC
         LIMIT $1
-      `, [limit]);
-      return result.rows;
+      `, limit);
+      return mergeRowsByIdDesc(shardResults, limit);
     });
     res.json(rows);
   });
@@ -1188,8 +716,13 @@ app.get('/api/transactions/history', async (req, res) => {
     const queryHash = createHash('sha1').update(JSON.stringify(sortedQueryEntries)).digest('hex').slice(0, 16);
     const payload = await cacheStore.getOrSet(`ali:tx:history:e${epoch}:${queryHash}`, 45, async () => {
       const query = buildHistoryQuery(req.query, transactionSummaryFields);
-      const result = await pool.query(query.text, query.values);
-      const rows = result.rows;
+      const shardResults = await dbManager.queryShardsForDateRange(
+        req.query.dateFrom,
+        req.query.dateTo,
+        query.text,
+        query.values
+      );
+      const rows = mergeRowsByIdDesc(shardResults, query.limit + 1);
       let hasMore = false;
       if (rows.length > query.limit) {
         rows.pop();
@@ -1210,14 +743,18 @@ app.get('/api/transactions/modified-since', async (req, res) => {
   const since = req.query.since ? new Date(String(req.query.since)) : new Date(0);
   const limit = Math.min(parseInt(req.query.limit) || 200, 1000);
   await withDatabase(res, async () => {
-    const result = await pool.query(`
+    const shardResults = await dbManager.queryAllShards(`
       SELECT ${transactionSummaryFields}, updated_at AS "updatedAt"
       FROM transactions
       WHERE updated_at > $1
       ORDER BY updated_at ASC
       LIMIT $2
     `, [isNaN(since.getTime()) ? new Date(0) : since, limit]);
-    res.json(result.rows);
+    const combined = shardResults
+      .flatMap(({ result }) => result.rows)
+      .sort((a, b) => new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime())
+      .slice(0, limit);
+    res.json(combined);
   });
 });
 
@@ -1230,7 +767,7 @@ app.get('/api/transactions/changes', async (req, res) => {
   await withDatabase(res, async () => {
     const epoch = await cacheStore.getTxEpoch();
     const payload = await cacheStore.getOrSet(`ali:tx:changes:e${epoch}:a${after}:l${limit}`, 60, async () => {
-      const result = await pool.query(`
+      const shardResults = await dbManager.queryAllShards(`
         SELECT
           c.change_id::text AS cursor,
           c.action AS "changeAction",
@@ -1251,7 +788,12 @@ app.get('/api/transactions/changes', async (req, res) => {
         LIMIT $2
       `, [after, limit]);
 
-      const changes = result.rows.map(row => ({
+      const mergedRows = shardResults
+        .flatMap(({ result }) => result.rows)
+        .sort((a, b) => Number(a.cursor) - Number(b.cursor))
+        .slice(0, limit);
+
+      const changes = mergedRows.map(row => ({
         cursor: row.cursor,
         action: row.changeAction,
         id: row.transactionId,
@@ -1309,14 +851,24 @@ app.get('/api/transactions', async (req, res) => {
   }
 
   await withDatabase(res, async () => {
-    const result = await pool.query(query, values);
-    res.json(result.rows);
+    const shardResults = await dbManager.queryAllShards(query, values);
+    res.json(mergeRowsByIdDesc(shardResults, limit));
   });
 });
+
+async function resolveIncomingSlip(rawSlip, label) {
+  if (typeof rawSlip !== 'string' || !rawSlip.startsWith('data:')) {
+    return rawSlip || null;
+  }
+  // Prevent large base64 slips from ever bloating PostgreSQL storage again.
+  const uploadedUrl = await uploadDataUriToCloudinary(rawSlip, { label });
+  return uploadedUrl || rawSlip;
+}
 
 app.post('/api/transactions', async (req, res) => {
   const tx = req.body || {};
   await withDatabase(res, async () => {
+    const resolvedSlip = await resolveIncomingSlip(tx.slip, `tx-${tx.clientId || Date.now()}`);
     const query = `
       INSERT INTO transactions (
         date, manual_date, amount, type, company, person, notes, payment_method,
@@ -1334,11 +886,16 @@ app.post('/api/transactions', async (req, res) => {
       tx.date || new Date().toISOString(), tx.manualDate || null, Number(tx.amount) || 0,
       tx.type || 'credit', tx.company || null, tx.person || null, tx.notes || '',
       tx.paymentMethod || 'cash', tx.location || '', tx.recordedBy || null,
-      normalizeBankName(tx.bank), tx.slip || null, JSON.stringify(tx.breakdown || {}),
+      normalizeBankName(tx.bank), resolvedSlip, JSON.stringify(tx.breakdown || {}),
       Boolean(tx.isSettlement), tx.clientId || null
     ];
-    const result = await pool.query(query, values);
-    const transaction = result.rows[0];
+    const { transaction, writtenShard } = await dbManager.executeShardWrite('insert-tx', async (writePool, shard) => {
+      const result = await writePool.query(query, values);
+      return { transaction: result.rows[0], writtenShard: shard };
+    });
+    if (writtenShard === dbManager.shardEntries[0]) {
+      dbManager.scheduleMirror(`upsert-tx-${transaction.id}`, () => dbManager.mirrorTransactionUpsert(transaction));
+    }
     await cacheStore.bumpTxEpoch();
     await cacheStore.set(`ali:tx:item:${transaction.id}`, transaction, 120);
     // The REST mutation is authoritative. Fetch latest note inventory and broadcast immediately.
@@ -1359,14 +916,15 @@ app.get('/api/transactions/:id', async (req, res) => {
     const cached = await cacheStore.get(cacheKey);
     if (cached) return res.json(cached);
 
-    const result = await pool.query(`
+    const shardResults = await dbManager.queryAllShards(`
       SELECT ${transactionSelectFields}
       FROM transactions
       WHERE id = $1
     `, [id]);
-    if (result.rowCount === 0) return res.status(404).json({ error: 'Transaction not found.' });
-    await cacheStore.set(cacheKey, result.rows[0], 120);
-    res.json(result.rows[0]);
+    const foundRow = shardResults.flatMap(({ result }) => result.rows)[0];
+    if (!foundRow) return res.status(404).json({ error: 'Transaction not found.' });
+    await cacheStore.set(cacheKey, foundRow, 120);
+    res.json(foundRow);
   });
 });
 
@@ -1377,6 +935,7 @@ app.put('/api/transactions/:id', async (req, res) => {
     return res.status(400).json({ error: 'A valid transaction id is required.' });
   }
   await withDatabase(res, async () => {
+    const resolvedSlip = await resolveIncomingSlip(tx.slip, `tx-${id}`);
     const query = `
       UPDATE transactions SET
         date=$1, manual_date=$2, amount=$3, type=$4, company=$5, person=$6,
@@ -1394,10 +953,10 @@ app.put('/api/transactions/:id', async (req, res) => {
       tx.date || new Date().toISOString(), tx.manualDate || null, Number(tx.amount) || 0,
       tx.type || 'credit', tx.company || null, tx.person || null, tx.notes || '',
       tx.paymentMethod || 'cash', tx.location || '', tx.recordedBy || null,
-      normalizeBankName(tx.bank), tx.slip || null, JSON.stringify(tx.breakdown || {}),
+      normalizeBankName(tx.bank), resolvedSlip, JSON.stringify(tx.breakdown || {}),
       Boolean(tx.isSettlement), tx.clientId || null, id
     ];
-    const result = await pool.query(query, values);
+    const result = await dbManager.updateTransactionAcrossShards(id, query, values);
     if (result.rowCount === 0) return res.status(404).json({ error: 'Transaction not found.' });
     const transaction = result.rows[0];
     await cacheStore.bumpTxEpoch();
@@ -1415,7 +974,7 @@ app.delete('/api/transactions/:id', async (req, res) => {
     return res.status(400).json({ error: 'A valid transaction id is required.' });
   }
   await withDatabase(res, async () => {
-    const result = await pool.query('DELETE FROM transactions WHERE id=$1', [id]);
+    const result = await dbManager.deleteTransactionAcrossShards(id);
     if (result.rowCount === 0) return res.status(404).json({ error: 'Transaction not found.' });
 
     await cacheStore.bumpTxEpoch();
@@ -1593,7 +1152,7 @@ const io = new Server(server, {
 
 io.use(async (socket, next) => {
   try {
-    await schemaReady;
+    await dbManager.ensureAnySchemaReady();
     const token = socket.handshake.auth?.token || socket.handshake.headers?.authorization?.replace(/^Bearer\s+/i, '');
     if (token) {
       try {
@@ -1676,7 +1235,61 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: err.message || 'Internal Server Error' });
 });
 
+let archiveInProgress = false;
+async function runSafeArchive(options = {}) {
+  if (archiveInProgress) {
+    throw new Error('Archive job is already running.');
+  }
+  archiveInProgress = true;
+  try {
+    const maxArchiveSizeMb = Math.max(0, Number.parseFloat(process.env.ARCHIVE_MAX_SIZE_MB || '850') || 850);
+    const keepMonths = Math.max(1, Number.parseInt(process.env.ARCHIVE_KEEP_MONTHS || '2', 10) || 2);
+    return await archiveTransactionsToAiven({
+      dbManager,
+      keepMonths,
+      maxArchiveSizeMb,
+      cacheStore,
+      ...options,
+    });
+  } finally {
+    archiveInProgress = false;
+  }
+}
+
+app.post('/api/admin/archive-month', requireAuth, async (req, res) => {
+  if (!req.authUser?.isAdmin) {
+    return res.status(403).json({ error: 'Admin permission required.' });
+  }
+  if (dbManager.archiveEntries.length === 0) {
+    return res.status(400).json({ error: 'ARCHIVE_DATABASE_URLS is not configured.' });
+  }
+  try {
+    const result = await runSafeArchive({
+      month: req.body?.month || null,
+      beforeDateIso: req.body?.beforeDateIso || null,
+      dryRun: Boolean(req.body?.dryRun),
+    });
+    return res.json(result);
+  } catch (error) {
+    console.error('Month-wise archive failed:', error);
+    return res.status(500).json({ error: error?.message || 'Archive failed.' });
+  }
+});
+
 const PORT = process.env.PORT || 3001;
 server.listen(PORT, () => {
   console.log(`🚀 Server is running on port ${PORT}`);
+  if (process.env.AUTO_ARCHIVE_ENABLED === 'true' && dbManager.archiveEntries.length > 0) {
+    const triggerAutoArchive = () => {
+      void runSafeArchive()
+        .then((res) => {
+          if (res?.archivedCount > 0) {
+            console.log(`📦 Auto-archived ${res.archivedCount} closed-month transactions from Neon to ${res.targetArchive}.`);
+          }
+        })
+        .catch((err) => console.warn('⚠️ Auto-archive warning:', err?.message || err));
+    };
+    setTimeout(triggerAutoArchive, 15_000);
+    setInterval(triggerAutoArchive, 12 * 3600 * 1000);
+  }
 });
