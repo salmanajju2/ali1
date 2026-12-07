@@ -181,10 +181,13 @@ const TransferModal: React.FC<{
             <button onClick={onClose} style={{background:'#F5F7FF',border:'1.5px solid #E0E7FF',color:'#6B7280'}} className="py-3.5 rounded-xl font-black text-[10px] uppercase active:scale-95 transition-all">Cancel</button>
             <button
               onClick={() => {
-                if (!toBank || !amount) return;
-                onConfirm(fromBank, toBank, parseFloat(amount), service);
+                if (!toBank) return;
+                const parsedAmount = parseFloat(amount);
+                if (isNaN(parsedAmount) || parsedAmount <= 0) return;
+                if (service !== 'COMMISSION' && service !== 'TOP UP' && service !== 'RETURN' && (!fromBank || fromBank === toBank)) return;
+                onConfirm(fromBank, toBank, parsedAmount, service);
               }}
-              disabled={(!toBank || !amount || isLoading) || (service !== 'COMMISSION' && service !== 'TOP UP' && service !== 'RETURN' && !fromBank)}
+              disabled={(!toBank || !amount || isNaN(parseFloat(amount)) || parseFloat(amount) <= 0 || isLoading) || (service !== 'COMMISSION' && service !== 'TOP UP' && service !== 'RETURN' && (!fromBank || fromBank === toBank))}
               className="py-3.5 rounded-xl bg-gradient-to-r from-indigo-600 to-purple-700 text-white font-black text-[10px] uppercase shadow-lg shadow-indigo-500/25 active:scale-95 transition-all disabled:opacity-50"
             >
               {isLoading ? 'Wait...' : (service === 'COMMISSION' || service === 'TOP UP' || service === 'RETURN') && !fromBank ? `Add ${service}` : 'Transfer'}
@@ -467,16 +470,16 @@ const AccountsPage: React.FC = () => {
         <p style={{color:'#9CA3AF'}} className="text-[10px] font-black uppercase tracking-widest pl-2">Quick Services</p>
         <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
           {[
-            { name: 'IMPS', company: 'IMPS', icon: '⚡', color: 'from-amber-400 to-orange-500' },
-            { name: 'NEFT', company: 'NEFT', icon: '🏛️', color: 'from-blue-400 to-indigo-500' },
-            { name: 'UPI', company: 'UPI', icon: '📱', color: 'from-indigo-400 to-blue-500' },
-            { name: 'Comm.', company: 'COMMISSION', icon: '💰', color: 'from-purple-400 to-pink-500' },
-            { name: 'Top Up', company: 'TOP UP', icon: '🔋', color: 'from-emerald-400 to-teal-500' },
-            { name: 'Return', company: 'RETURN M-CASH', icon: '🔄', color: 'from-rose-400 to-pink-500' },
+            { name: 'IMPS', service: 'IMPS', icon: '⚡', color: 'from-amber-400 to-orange-500' },
+            { name: 'NEFT', service: 'NEFT', icon: '🏛️', color: 'from-blue-400 to-indigo-500' },
+            { name: 'UPI', service: 'UPI', icon: '📱', color: 'from-indigo-400 to-blue-500' },
+            { name: 'Comm.', service: 'COMMISSION', icon: '💰', color: 'from-purple-400 to-pink-500' },
+            { name: 'Top Up', service: 'TOP UP', icon: '🔋', color: 'from-emerald-400 to-teal-500' },
+            { name: 'Return', service: 'RETURN', icon: '🔄', color: 'from-rose-400 to-pink-500' },
           ].map(s => (
             <button
               key={s.name}
-              onClick={() => setTransferModal({ service: s.name })}
+              onClick={() => setTransferModal({ service: s.service })}
               style={{background:'white',border:'1px solid #E0E7FF',borderRadius:'1.5rem',boxShadow:'0 2px 8px rgba(99,102,241,0.06)'}}
               className="flex flex-col items-center gap-2 group active:scale-95 transition-all p-3 hover:shadow-md"
             >
@@ -515,7 +518,7 @@ const AccountsPage: React.FC = () => {
               )}
 
               {/* ── top row ── */}
-              <Link to={`/accounts/${bank}`} className="flex items-center gap-4 p-5 active:scale-[0.99] transition-transform">
+              <Link to={`/accounts/${encodeURIComponent(bank)}`} className="flex items-center gap-4 p-5 active:scale-[0.99] transition-transform">
                 {/* Name + balance */}
                 <div className="flex-1 min-w-0">
                   <p className={`text-[10px] font-black uppercase tracking-widest leading-none mb-1.5 ${isMaster ? 'text-indigo-100' : ''}`} style={isMaster ? {} : {color:'#9CA3AF'}}>

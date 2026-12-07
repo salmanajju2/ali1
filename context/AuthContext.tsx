@@ -11,9 +11,28 @@ import { API_ORIGIN } from '../services/apiConfig';
 import { firebaseAuth } from '../services/firebase';
 
 const TOKEN_STORAGE_KEY = 'ali_enterprises_firebase_id_token';
+const CACHED_PROFILE_STORAGE_KEY = 'ali_cached_user_profile_v1';
 const AUTH_HYDRATION_TIMEOUT_MS = 45000;
 const AUTH_HYDRATION_MAX_ATTEMPTS = 4;
 const inFlightHydrations = new Map<string, Promise<User>>();
+
+const readCachedUserProfile = (uid: string): User | null => {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(CACHED_PROFILE_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (parsed && parsed.uid === uid) return parsed as User;
+  } catch {}
+  return null;
+};
+
+const writeCachedUserProfile = (user: User | null) => {
+  if (typeof window === 'undefined') return;
+  try {
+    if (user) window.localStorage.setItem(CACHED_PROFILE_STORAGE_KEY, JSON.stringify(user));
+    else window.localStorage.removeItem(CACHED_PROFILE_STORAGE_KEY);
+  } catch {}
+};
 
 export interface User {
   uid: string;
@@ -51,13 +70,14 @@ export const getSessionToken = (): string | null => {
   }
 };
 
-export const refreshSessionToken = async (): Promise<string | null> => {
+export const refreshSessionToken = async (forceRefresh = false): Promise<string | null> => {
   const firebaseUser = firebaseAuth.currentUser;
   if (!firebaseUser) {
-    storeToken(null);
-    return null;
+    // Firebase restores IndexedDB auth asynchronously on page load; do not wipe the
+    // persisted token while currentUser is still null during early socket/API calls.
+    return getSessionToken();
   }
-  const token = await firebaseUser.getIdToken();
+  const token = await firebaseUser.getIdToken(forceRefresh);
   storeToken(token);
   return token;
 };
@@ -204,23 +224,51 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   }, [currentUser]);
 
   useEffect(() => {
+    const applyStableUser = (nextUser: User | null) => {
+      writeCachedUserProfile(nextUser);
+      setCurrentUser(prev => {
+        if (
+          prev &&
+          nextUser &&
+          prev.uid === nextUser.uid &&
+          prev.email === nextUser.email &&
+          prev.displayName === nextUser.displayName &&
+          prev.isAdmin === nextUser.isAdmin
+        ) {
+          return prev;
+        }
+        return nextUser;
+      });
+    };
+
     const unsubscribe = onIdTokenChanged(firebaseAuth, async (firebaseUser) => {
       if (!firebaseUser) {
         storeToken(null);
-        setCurrentUser(null);
+        applyStableUser(null);
         setLoading(false);
         return;
       }
       try {
         const user = await hydrateBackendUser(firebaseUser);
-        setCurrentUser(user);
+        applyStableUser(user);
       } catch (error: any) {
         console.error('Unable to hydrate backend Firebase user:', error);
         const isAuthRejection = error?.status === 401;
-        const sameSignedInUser = currentUserRef.current?.uid === firebaseUser.uid;
-        if (isAuthRejection || !sameSignedInUser) {
+        if (isAuthRejection) {
           storeToken(null);
-          setCurrentUser(null);
+          applyStableUser(null);
+        } else if (currentUserRef.current?.uid === firebaseUser.uid) {
+          // Keep existing signed-in session during transient offline/5xx states.
+        } else {
+          // Cold start offline: allow localDB/offline work using the cached user profile.
+          const cached = readCachedUserProfile(firebaseUser.uid);
+          const fallbackUser: User = cached || {
+            uid: firebaseUser.uid,
+            email: firebaseUser.email,
+            displayName: firebaseUser.displayName || (firebaseUser.email ? firebaseUser.email.split('@')[0] : 'User'),
+            isAdmin: false,
+          };
+          applyStableUser(fallbackUser);
         }
       } finally {
         setLoading(false);

@@ -63,6 +63,9 @@ async function ensureDatabaseSchema(pool, options = {}) {
     LANGUAGE plpgsql
     AS $$
     BEGIN
+      IF current_setting('app.preserve_updated_at', true) = 'on' THEN
+        RETURN NEW;
+      END IF;
       NEW.updated_at = CURRENT_TIMESTAMP;
       RETURN NEW;
     END;
@@ -82,6 +85,8 @@ async function ensureDatabaseSchema(pool, options = {}) {
   await pool.query(`CREATE INDEX IF NOT EXISTS transactions_company_idx ON transactions(company)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS transactions_person_idx ON transactions(person)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS transactions_type_idx ON transactions(type)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS transactions_bank_upper_idx ON transactions((upper(trim(bank))))`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS transactions_client_id_idx ON transactions(client_id) WHERE client_id IS NOT NULL`);
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS transaction_change_log (
@@ -98,6 +103,9 @@ async function ensureDatabaseSchema(pool, options = {}) {
     LANGUAGE plpgsql
     AS $$
     BEGIN
+      IF current_setting('app.skip_change_log', true) = 'on' THEN
+        RETURN COALESCE(NEW, OLD);
+      END IF;
       IF TG_OP = 'INSERT' THEN
         INSERT INTO transaction_change_log (transaction_id, action) VALUES (NEW.id, 'add');
         RETURN NEW;

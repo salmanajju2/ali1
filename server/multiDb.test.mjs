@@ -368,6 +368,5 @@ test('archiveTransactionsToAiven verifies counts & sums before deleting from Neo
   assert.equal(aivenRows.size, 2);
   assert.equal(neonRows.size, 1);
   assert.equal(neonRows.has(12), true);
-  assert.ok(neonSqlLog.some((s) => s.includes('DISABLE TRIGGER log_transactions_change')));
-  assert.ok(neonSqlLog.some((s) => s.includes('ENABLE TRIGGER log_transactions_change')));
+  assert.ok(neonSqlLog.some((s) => s.includes("SET LOCAL app.skip_change_log = 'on'")));
 });

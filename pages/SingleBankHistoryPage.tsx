@@ -1,6 +1,7 @@
 import React, { useMemo, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useAppContext } from '../context/AppContext';
+import { Transaction } from '../types';
 import { BANK_LOGOS } from '../constants';
 import { ArrowLeftIcon } from '../components/icons/ArrowLeftIcon';
 import { ArrowPathIcon } from '../components/icons/ArrowPathIcon';
@@ -27,30 +28,70 @@ const SingleBankHistoryPage: React.FC = () => {
   const currentUserName = user?.displayName || user?.email || 'Unknown User';
   const defaultLocation = locations[0] || 'NA';
 
-  const bankTransactions = useMemo(() => {
-    let banksToShow: string[] = [];
+  const banksForThisAccount = useMemo(() => {
+    if (bankName === 'ALI ENTERPRISES') return ['ALI ENTERPRISES', 'BOB', 'AXIS', 'PNB'];
+    if (bankName === 'FINO') return ['FINO', 'BOB FINO', 'PNB FINO', 'SBI FINO', 'SB FINO'];
+    if (bankName === 'LAXMAN') return ['LAXMAN', '7902099709'];
+    return bankName ? [bankName] : [];
+  }, [bankName]);
+
+  const isBankCredit = useCallback((tx: Transaction) => {
+    const isDeposit = !tx.company || tx.company === 'NA';
+    return (tx.paymentMethod === 'upi')
+      ? (tx.type === 'credit')
+      : (isDeposit ? (tx.type === 'debit') : (tx.type === 'credit'));
+  }, []);
+
+  const matchesAccountStatement = useCallback((tx: Transaction) => {
+    const isBankMatch = Boolean(tx.bank && banksForThisAccount.includes(tx.bank));
+    if (!isBankMatch) return false;
+
     if (bankName === 'ALI ENTERPRISES') {
-      banksToShow = ['ALI ENTERPRISES', 'BOB', 'AXIS', 'PNB'];
-    } else if (bankName === 'FINO') {
-      banksToShow = ['FINO', 'BOB FINO', 'PNB FINO', 'SBI FINO', 'SB FINO'];
-    } else if (bankName === 'LAXMAN') {
-      banksToShow = ['LAXMAN', '7902099709'];
-    } else if (bankName) {
-      banksToShow = [bankName];
+      // Hide the child-bank leg of internal transfers from the master statement to prevent duplicate +/- entries
+      if (tx.company === 'INTERNAL TRANSFER' && tx.bank !== 'ALI ENTERPRISES') {
+        return false;
+      }
+      // Only show names that contain "APB" or "ABP" (case insensitive) OR are Internal Transfers
+      const personName = (tx.person || '').toUpperCase();
+      if (!(personName.includes('APB') || personName.includes('ABP') || tx.company === 'INTERNAL TRANSFER')) {
+        return false;
+      }
     }
 
-    return transactions
-      .filter(tx => {
-        const isBankMatch = tx.bank && banksToShow.includes(tx.bank);
+    return true;
+  }, [bankName, banksForThisAccount]);
 
+  const accountTransactionsWithBalance = useMemo(() => {
+    const chronological = transactions
+      .filter(matchesAccountStatement)
+      .sort((a, b) => {
+        const dateDiff = new Date(a.date).getTime() - new Date(b.date).getTime();
+        if (dateDiff !== 0) return dateDiff;
+        return String(a.id).localeCompare(String(b.id), undefined, { numeric: true });
+      });
+
+    let runningBalance = 0;
+    const withBalance = chronological.map(tx => {
+      runningBalance += isBankCredit(tx) ? tx.amount : -tx.amount;
+      return { ...tx, closingBalance: runningBalance };
+    });
+
+    return withBalance.reverse();
+  }, [transactions, matchesAccountStatement, isBankCredit]);
+
+  const bankTransactions = useMemo(() => {
+    const startBoundary = startDate ? new Date(`${startDate}T00:00:00`) : null;
+    const endBoundary = endDate ? new Date(`${endDate}T23:59:59.999`) : null;
+
+    return accountTransactionsWithBalance
+      .filter(tx => {
         let isDateMatch = true;
-        if (startDate) {
-          isDateMatch = isDateMatch && new Date(tx.date) >= new Date(startDate);
+        const txDate = new Date(tx.date);
+        if (startBoundary) {
+          isDateMatch = isDateMatch && txDate >= startBoundary;
         }
-        if (endDate) {
-          const endDateTime = new Date(endDate);
-          endDateTime.setHours(23, 59, 59, 999);
-          isDateMatch = isDateMatch && new Date(tx.date) <= endDateTime;
+        if (endBoundary) {
+          isDateMatch = isDateMatch && txDate <= endBoundary;
         }
 
         let isSearchMatch = true;
@@ -72,22 +113,9 @@ const SingleBankHistoryPage: React.FC = () => {
           isCommissionMatch = tx.company === 'COMMISSION';
         }
 
-        if (bankName === 'ALI ENTERPRISES') {
-          // Hide the child-bank leg of internal transfers from the master statement to prevent duplicate +/- entries
-          if (tx.company === 'INTERNAL TRANSFER' && tx.bank !== 'ALI ENTERPRISES') {
-            return false;
-          }
-          // Only show names that contain "APB" or "ABP" (case insensitive) OR are Internal Transfers
-          const personName = (tx.person || '').toUpperCase();
-          if (!(personName.includes('APB') || personName.includes('ABP') || tx.company === 'INTERNAL TRANSFER')) {
-            return false;
-          }
-        }
-
-        return isBankMatch && isDateMatch && isSearchMatch && isCompanyMatch && isCommissionMatch;
-      })
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [transactions, bankName, startDate, endDate, searchTerm, selectedCompany, showOnlyCommission]);
+        return isDateMatch && isSearchMatch && isCompanyMatch && isCommissionMatch;
+      });
+  }, [accountTransactionsWithBalance, startDate, endDate, searchTerm, selectedCompany, showOnlyCommission]);
 
   const paginatedTransactions = useMemo(() => {
     return bankTransactions.slice(0, visibleCount);
@@ -97,44 +125,24 @@ const SingleBankHistoryPage: React.FC = () => {
     setVisibleCount(TRANSACTIONS_PER_PAGE);
   }, [bankName, startDate, endDate, searchTerm, selectedCompany, showOnlyCommission]);
 
-  const banksForThisAccount = useMemo(() => {
-    if (bankName === 'ALI ENTERPRISES') return ['ALI ENTERPRISES', 'BOB', 'AXIS', 'PNB'];
-    if (bankName === 'FINO') return ['FINO', 'BOB FINO', 'PNB FINO', 'SBI FINO', 'SB FINO'];
-    if (bankName === 'LAXMAN') return ['LAXMAN', '7902099709'];
-    return bankName ? [bankName] : [];
-  }, [bankName]);
-
-  const calculateBalanceForRange = useCallback((txs: any[], start?: string, end?: string) => {
+  const calculateBalanceForRange = useCallback((txs: Transaction[], startBoundary?: Date | null, endBoundary?: Date | null, endExclusive?: Date | null) => {
     return txs.filter(tx => {
-      const isBankMatch = tx.bank && banksForThisAccount.includes(tx.bank);
-      if (!isBankMatch) return false;
+      if (!matchesAccountStatement(tx)) return false;
 
-      if (bankName === 'ALI ENTERPRISES') {
-        if (tx.company === 'INTERNAL_TRANSFER' && tx.bank !== 'ALI ENTERPRISES') return false;
-        const personName = (tx.person || '').toUpperCase();
-        if (!(personName.includes('APB') || personName.includes('ABP') || tx.company === 'INTERNAL TRANSFER')) return false;
-      }
-
-      if (start && new Date(tx.date) < new Date(start)) return false;
-      if (end) {
-        const endDateTime = new Date(end);
-        endDateTime.setHours(23, 59, 59, 999);
-        if (new Date(tx.date) > endDateTime) return false;
-      }
+      const txDate = new Date(tx.date);
+      if (startBoundary && txDate < startBoundary) return false;
+      if (endBoundary && txDate > endBoundary) return false;
+      if (endExclusive && txDate >= endExclusive) return false;
       return true;
-    }).reduce((sum, tx) => {
-      const isDeposit = !tx.company || tx.company === 'NA';
-      const isIn = (tx.paymentMethod === 'upi')
-        ? (tx.type === 'credit')
-        : (isDeposit ? (tx.type === 'debit') : (tx.type === 'credit'));
-      return sum + (isIn ? tx.amount : -tx.amount);
-    }, 0);
-  }, [bankName, banksForThisAccount]);
+    }).reduce((sum, tx) => sum + (isBankCredit(tx) ? tx.amount : -tx.amount), 0);
+  }, [matchesAccountStatement, isBankCredit]);
 
   const { openingBalance, periodNet, closingBalance } = useMemo(() => {
-    const opBal = startDate ? calculateBalanceForRange(transactions, undefined, (new Date(new Date(startDate).getTime() - 1)).toISOString()) : 0;
-    const pNet = calculateBalanceForRange(transactions, startDate, endDate);
-    const clBal = calculateBalanceForRange(transactions, undefined, endDate);
+    const startBoundary = startDate ? new Date(`${startDate}T00:00:00`) : null;
+    const endBoundary = endDate ? new Date(`${endDate}T23:59:59.999`) : null;
+    const opBal = startBoundary ? calculateBalanceForRange(transactions, null, null, startBoundary) : 0;
+    const pNet = calculateBalanceForRange(transactions, startBoundary, endBoundary, null);
+    const clBal = calculateBalanceForRange(transactions, null, endBoundary, null);
 
     return {
       openingBalance: opBal,
@@ -148,12 +156,7 @@ const SingleBankHistoryPage: React.FC = () => {
     let totalOut = 0;
 
     bankTransactions.forEach(tx => {
-      const isDeposit = !tx.company || tx.company === 'NA';
-      const isIn = (tx.paymentMethod === 'upi')
-        ? (tx.type === 'credit')
-        : (isDeposit ? (tx.type === 'debit') : (tx.type === 'credit'));
-
-      if (isIn) {
+      if (isBankCredit(tx)) {
         totalIn += tx.amount;
       } else {
         totalOut += tx.amount;
@@ -161,7 +164,7 @@ const SingleBankHistoryPage: React.FC = () => {
     });
 
     return { credits: totalIn, debits: totalOut };
-  }, [bankTransactions]);
+  }, [bankTransactions, isBankCredit]);
 
   const currencyFormatter = new Intl.NumberFormat('en-IN', {
     style: 'currency',
@@ -379,10 +382,7 @@ const SingleBankHistoryPage: React.FC = () => {
       >
         <div className="divide-y" style={{ borderColor: '#E0E7FF' }}>
           {paginatedTransactions.map((tx, index) => {
-            const isDeposit = !tx.company || tx.company === 'NA';
-            let isIn = (tx.paymentMethod === 'upi')
-              ? (tx.type === 'credit')
-              : (isDeposit ? (tx.type === 'debit') : (tx.type === 'credit'));
+            const isIn = isBankCredit(tx);
 
             return (
               <div key={tx.id} className="flex items-center justify-between p-4 sm:p-5 transition-all gap-3" style={{ borderColor: '#E0E7FF' }}
@@ -416,7 +416,7 @@ const SingleBankHistoryPage: React.FC = () => {
                     </p>
                     <div className="mt-1 flex items-center">
                        <span className="text-[8px] font-black uppercase tracking-[0.15em] px-1.5 py-0.5 rounded" style={{ color: '#6366F1', background: '#EEF2FF', border: '1px solid #E0E7FF' }}>
-                         By: {tx.recordedBy.replace('@gmail.com', '')}
+                         By: {(tx.recordedBy || 'Unknown').replace('@gmail.com', '')}
                        </span>
                     </div>
                   </div>
@@ -425,6 +425,18 @@ const SingleBankHistoryPage: React.FC = () => {
                   <div className="text-right">
                     <div className={`text-[15px] sm:text-[18px] font-black tabular-nums transition-all tracking-tighter leading-none ${isIn ? 'text-emerald-600' : 'text-rose-600'}`}>
                       {isIn ? '+' : '-'}₹{tx.amount.toLocaleString('en-IN')}
+                    </div>
+                    <div className="mt-1.5 flex justify-end">
+                      <span
+                        className="text-[10px] sm:text-[11px] font-bold uppercase tracking-wider tabular-nums px-1.5 py-0.5 rounded"
+                        style={{
+                          color: tx.closingBalance >= 0 ? '#4338CA' : '#BE123C',
+                          background: tx.closingBalance >= 0 ? '#EEF2FF' : '#FFF1F2',
+                          border: tx.closingBalance >= 0 ? '1px solid #E0E7FF' : '1px solid #FECDD3'
+                        }}
+                      >
+                        Closing {currencyFormatter.format(tx.closingBalance)}
+                      </span>
                     </div>
                     {tx.notes && <p className="hidden sm:block text-[9px] font-bold italic mt-1 max-w-[150px] truncate" style={{ color: '#9CA3AF' }}>{tx.notes}</p>}
                   </div>

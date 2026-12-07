@@ -65,7 +65,8 @@ export const uploadSlip = async (rawBase64Data: string): Promise<string | null> 
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 20000); // 20s timeout for slow networks
 
-        const response = await fetch(`https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/image/upload`, {
+        const uploadResourceType = rawBase64Data.startsWith('data:application/pdf') ? 'auto' : 'image';
+        const response = await fetch(`https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/${uploadResourceType}/upload`, {
           method: 'POST',
           body: formData,
           signal: controller.signal,

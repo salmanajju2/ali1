@@ -119,9 +119,6 @@ class RealtimeSyncService {
       // background/network transition. Ask AppContext for one authoritative
       // PostgreSQL refresh as soon as the socket is available again.
       void this.syncCallback?.({ action: 'sync', reason: 'socket-connected' });
-      // Explicitly ask for reconciliation as well. This keeps the APK correct if
-      // a proxy restored a stale transport without replaying its missed broadcast.
-      this.socket?.emit('transaction-updated', { action: 'sync-status-check', testId: `apk-reconnect-${Date.now()}` });
     });
 
     this.socket.on('trigger-sync', async (data: any) => {
@@ -153,9 +150,8 @@ class RealtimeSyncService {
 
       // If token expired or auth error, refresh token and reconnect
       if (err.message?.includes('Sign-in') || err.message?.includes('token') || err.message?.includes('Auth')) {
-        const freshToken = await refreshSessionToken().catch(() => null);
+        const freshToken = await refreshSessionToken(true).catch(() => null);
         if (freshToken && this.socket) {
-          this.socket.auth = { token: freshToken };
           this.socket.connect();
         }
       }
@@ -172,10 +168,19 @@ class RealtimeSyncService {
       await this.init();
     }
     if (this.socket?.connected) return;
-    const token = (await refreshSessionToken().catch(() => null)) || getSessionToken();
+    await refreshSessionToken().catch(() => null);
     if (this.socket) {
-      this.socket.auth = { token: token || null };
       this.socket.connect();
+    }
+  }
+
+  public disconnect() {
+    this.stopDisconnectedPolling();
+    if (this.socket?.connected) {
+      this.socket.disconnect();
+    }
+    if (this.onStatusChange) {
+      this.onStatusChange(false);
     }
   }
 

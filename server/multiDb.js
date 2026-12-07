@@ -1,3 +1,4 @@
+const tls = require('tls');
 const { Pool: DefaultPool } = require('pg');
 const { ensureDatabaseSchema, isDatabaseReadOnly } = require('./dbSchema');
 const { isReadOnlyDbError } = require('./firebaseAuth');
@@ -42,7 +43,7 @@ function buildPgPool(connectionString, { poolMax = 10, aivenCa = '', PoolClass =
   return new PoolClass({
     connectionString: parsed.toString(),
     ssl: aivenCa
-      ? { ca: aivenCa, rejectUnauthorized: true }
+      ? { ca: [...tls.rootCertificates, aivenCa], rejectUnauthorized: true }
       : { rejectUnauthorized: false },
     max: poolMax,
     idleTimeoutMillis: 20_000,
@@ -336,6 +337,7 @@ function createMultiDbManager({
   async function executeShardWrite(actionName, writeFn) {
     const tried = new Set();
     let forceCheck = false;
+    let lastErr = null;
 
     while (tried.size < shardEntries.length) {
       const shard = await getWritableShard({ forceCheck });
@@ -348,6 +350,7 @@ function createMultiDbManager({
         invalidateDateBoundsCache();
         return res;
       } catch (err) {
+        lastErr = err;
         if ((isCapacityOrReadOnlyError(err) || isUnavailableDbError(err)) && shardEntries.length > 1) {
           shard.markedFull = true;
           shard.lastError = `${actionName}: ${err?.message || err}`;
@@ -357,6 +360,10 @@ function createMultiDbManager({
         }
         throw err;
       }
+    }
+
+    if (lastErr) {
+      throw lastErr;
     }
 
     const active = shardEntries[activeWriteShardIndex];
@@ -412,7 +419,7 @@ function createMultiDbManager({
     return entry;
   }
 
-  async function queryEntries(entries, sql, params = []) {
+  async function queryEntries(entries, sql, params = [], { strict = false } = {}) {
     const settled = await Promise.allSettled(entries.map(async (entry) => {
       if (entry === shardEntries[0]) {
         const result = await queryRead(sql, params);
@@ -432,6 +439,7 @@ function createMultiDbManager({
         firstError = outcome.reason;
       }
     }
+    if (strict && firstError) throw firstError;
     if (successes.length === 0 && firstError) throw firstError;
     return successes;
   }
@@ -442,7 +450,7 @@ function createMultiDbManager({
       const result = await queryRead(sql, params);
       return [{ shard: all[0], result }];
     }
-    return queryEntries(all, sql, params);
+    return queryEntries(all, sql, params, { strict: true });
   }
 
   async function queryShardsForDateRange(rawDateFrom, rawDateTo, sql, params = []) {
@@ -458,7 +466,7 @@ function createMultiDbManager({
     const toExclusiveIso = parsedTo ? nextHistoryDate(parsedTo) : null;
 
     if (!fromIso && !toExclusiveIso) {
-      return queryEntries(all, sql, params);
+      return queryEntries(all, sql, params, { strict: true });
     }
 
     await Promise.allSettled(all.map((entry) => refreshEntryDateBounds(entry)));
@@ -471,7 +479,7 @@ function createMultiDbManager({
     });
 
     const selected = matching.length > 0 ? matching : all;
-    return queryEntries(selected, sql, params);
+    return queryEntries(selected, sql, params, { strict: true });
   }
 
   async function queryRecentSmart(sql, limit) {
@@ -481,7 +489,7 @@ function createMultiDbManager({
     }
 
     // Query hot shard(s) first (Neon); only query cold archive DBs if hot shards have fewer than `limit` rows.
-    const hotResults = await queryEntries(shardEntries, sql, [limit]);
+    const hotResults = await queryEntries(shardEntries, sql, [limit], { strict: true });
     const hotCount = hotResults.reduce((sum, { result }) => sum + result.rows.length, 0);
     if (hotCount >= limit || archiveEntries.length === 0) {
       return hotResults;
@@ -494,26 +502,32 @@ function createMultiDbManager({
 
   async function updateTransactionAcrossShards(txId, sql, values) {
     const candidates = [...shardEntries.slice().reverse(), ...archiveEntries];
+    let matchedRes = null;
+    let unavailableErr = null;
     for (const entry of candidates) {
       try {
         const res = await entry.pool.query(sql, values);
         if (res.rowCount > 0) {
           invalidateDateBoundsCache();
-          if (entry === shardEntries[0]) {
+          if (!matchedRes) {
+            matchedRes = res;
             scheduleMirror(`upsert-tx-${txId}`, () => mirrorTransactionUpsert(res.rows[0]));
           }
-          return res;
         }
       } catch (err) {
         if (!isUnavailableDbError(err)) throw err;
+        unavailableErr = unavailableErr || err;
       }
     }
+    if (matchedRes) return matchedRes;
+    if (unavailableErr) throw unavailableErr;
     return { rowCount: 0, rows: [] };
   }
 
   async function deleteTransactionAcrossShards(txId) {
     const id = Number(txId);
     let totalDeleted = 0;
+    let unavailableErr = null;
     const candidates = [...shardEntries.slice().reverse(), ...archiveEntries];
     for (const entry of candidates) {
       try {
@@ -521,14 +535,14 @@ function createMultiDbManager({
         if (res.rowCount > 0) {
           totalDeleted += res.rowCount;
           invalidateDateBoundsCache();
-          if (entry === shardEntries[0]) {
-            scheduleMirror(`delete-tx-${id}`, () => mirrorTransactionDelete(id));
-          }
+          scheduleMirror(`delete-tx-${id}`, () => mirrorTransactionDelete(id));
         }
       } catch (err) {
         if (!isUnavailableDbError(err)) throw err;
+        unavailableErr = unavailableErr || err;
       }
     }
+    if (totalDeleted === 0 && unavailableErr) throw unavailableErr;
     return { rowCount: totalDeleted };
   }
 

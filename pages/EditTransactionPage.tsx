@@ -105,8 +105,39 @@ const EditTransactionPage: React.FC = () => {
                 setManualDate(localDateString);
             };
             void populateForm();
-        } else if (transactions.length > 0) {
-            navigate('/history');
+        } else {
+            let cancelled = false;
+            const loadMissingFromServer = async () => {
+                try {
+                    const serverTx = await aivenDatabase.getTransaction(transactionId);
+                    if (cancelled) return;
+                    if (serverTx) {
+                        setTransaction(serverTx);
+                        setPerson(serverTx.person || '');
+                        setCompany(serverTx.company || 'NA');
+                        setFormLocation(serverTx.location);
+                        setRecordedBy(serverTx.recordedBy);
+                        setTransactionType(serverTx.type);
+                        setAmount(serverTx.amount);
+                        setSelectedBank(serverTx.bank || '');
+                        setSlip(serverTx.slip || null);
+                        setHasSlip(!!serverTx.slip);
+                        setBreakdown(serverTx.breakdown || {});
+                        const dateToUse = serverTx.manualDate || serverTx.date || new Date();
+                        const localDate = new Date(dateToUse);
+                        const localDateString = new Date(localDate.getTime() - localDate.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+                        setManualDate(localDateString);
+                        return;
+                    }
+                } catch (fetchErr) {
+                    console.warn('Unable to fetch transaction from server for editing:', fetchErr);
+                }
+                if (!cancelled && transactions.length > 0) {
+                    navigate('/history');
+                }
+            };
+            void loadMissingFromServer();
+            return () => { cancelled = true; };
         }
     }, [transactionId, transactions, navigate, transaction]);
 

@@ -240,7 +240,14 @@ async function withDatabase(res, action) {
     await action();
   } catch (error) {
     console.error('PostgreSQL request failed:', error);
-    res.status(500).json({ error: 'Database request failed. Check DATABASE_URL and TLS configuration.' });
+    const isTransient = dbManager.isUnavailableDbError(error) || dbManager.isCapacityOrReadOnlyError(error);
+    const status = isTransient ? 503 : 500;
+    const message = dbManager.isCapacityOrReadOnlyError(error)
+      ? 'Database storage is full (read-only mode). Free up PostgreSQL storage or check archive.'
+      : isTransient
+        ? 'Database service temporarily unavailable. Please retry shortly.'
+        : 'Database request failed. Check DATABASE_URL and TLS configuration.';
+    res.status(status).json({ error: message });
   }
 }
 
@@ -491,12 +498,14 @@ app.put('/api/settings/banks/:name', async (req, res) => {
       }
       return updated;
     });
-    if (renamedTransactions) {
+    if (oldName !== newName) {
       dbManager.scheduleMetadataMirror(`bank-rename-${oldName}`, (p) =>
         p.query(`UPDATE transactions SET bank = $2 WHERE upper(trim(bank)) = $1`, [oldName, newName])
       );
-      await cacheStore.bumpTxEpoch();
-      publishTransactionEvent('sync', { reason: 'bank-renamed' });
+      if (renamedTransactions) {
+        await cacheStore.bumpTxEpoch();
+        publishTransactionEvent('sync', { reason: 'bank-renamed' });
+      }
     }
     res.json({ ok: true, settings });
   });
@@ -688,7 +697,7 @@ function parseTransactionLimit(value, fallback = -1) {
 // Small, bounded response used by APK startup and routine reconciliation.
 // The newest records have the largest IDs because PostgreSQL assigns IDs on insert.
 app.get('/api/transactions/recent', async (req, res) => {
-  const limit = Math.min(parseInt(req.query.limit) || 500, 2000);
+  const limit = parseTransactionLimit(req.query.limit, 500);
   await withDatabase(res, async () => {
     const epoch = await cacheStore.getTxEpoch();
     const rows = await cacheStore.getOrSet(`ali:tx:recent:e${epoch}:l${limit}`, 60, async () => {
@@ -741,7 +750,7 @@ app.get('/api/transactions/history', async (req, res) => {
 // Endpoint to fetch transactions modified since a given timestamp (for direct SQL edits)
 app.get('/api/transactions/modified-since', async (req, res) => {
   const since = req.query.since ? new Date(String(req.query.since)) : new Date(0);
-  const limit = Math.min(parseInt(req.query.limit) || 200, 1000);
+  const limit = Math.min(parseTransactionLimit(req.query.limit, 200), 1000);
   await withDatabase(res, async () => {
     const shardResults = await dbManager.queryAllShards(`
       SELECT ${transactionSummaryFields}, updated_at AS "updatedAt"
@@ -865,10 +874,61 @@ async function resolveIncomingSlip(rawSlip, label) {
   return uploadedUrl || rawSlip;
 }
 
+function serializeBreakdown(rawBreakdown) {
+  if (!rawBreakdown) return '{}';
+  if (typeof rawBreakdown === 'string') {
+    try {
+      const parsed = JSON.parse(rawBreakdown);
+      return JSON.stringify(parsed && typeof parsed === 'object' ? parsed : {});
+    } catch {
+      return '{}';
+    }
+  }
+  if (typeof rawBreakdown === 'object' && !Array.isArray(rawBreakdown)) {
+    return JSON.stringify(rawBreakdown);
+  }
+  return '{}';
+}
+
+function normalizeIsoDate(rawDate) {
+  if (!rawDate) return new Date().toISOString();
+  const parsed = new Date(rawDate);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return typeof rawDate === 'string' && rawDate.includes('T') && rawDate.endsWith('Z')
+    ? rawDate
+    : parsed.toISOString();
+}
+
 app.post('/api/transactions', async (req, res) => {
   const tx = req.body || {};
+  const numericAmount = Number(tx.amount);
+  if (!Number.isFinite(numericAmount) || numericAmount < 0) {
+    return res.status(400).json({ error: 'A valid non-negative amount is required.' });
+  }
+  const txType = tx.type === 'debit' ? 'debit' : (tx.type === 'credit' || !tx.type ? 'credit' : null);
+  if (!txType) {
+    return res.status(400).json({ error: 'Invalid transaction type.' });
+  }
+  const isoDate = normalizeIsoDate(tx.date);
+  if (!isoDate) {
+    return res.status(400).json({ error: 'Invalid transaction date.' });
+  }
+  const clientId = typeof tx.clientId === 'string' && tx.clientId.trim() ? tx.clientId.trim() : null;
+
   await withDatabase(res, async () => {
-    const resolvedSlip = await resolveIncomingSlip(tx.slip, `tx-${tx.clientId || Date.now()}`);
+    if (clientId) {
+      const existingByClientId = await dbManager.queryAllShards(
+        `SELECT ${transactionSelectFields} FROM transactions WHERE client_id = $1 LIMIT 1`,
+        [clientId]
+      ).catch(() => []);
+      const existingRow = existingByClientId.flatMap(({ result }) => result.rows)[0];
+      if (existingRow) {
+        const noteInventory = await getCashNoteInventorySnapshot();
+        return res.status(200).json({ id: existingRow.id, noteInventory, ok: true, duplicate: true });
+      }
+    }
+
+    const resolvedSlip = await resolveIncomingSlip(tx.slip, `tx-${clientId || Date.now()}`);
     const query = `
       INSERT INTO transactions (
         date, manual_date, amount, type, company, person, notes, payment_method,
@@ -883,21 +943,19 @@ app.post('/api/transactions', async (req, res) => {
         is_synced AS "isSynced", is_settlement AS "isSettlement", client_id AS "clientId"
     `;
     const values = [
-      tx.date || new Date().toISOString(), tx.manualDate || null, Number(tx.amount) || 0,
-      tx.type || 'credit', tx.company || null, tx.person || null, tx.notes || '',
+      isoDate, tx.manualDate || null, numericAmount,
+      txType, tx.company || null, tx.person || null, tx.notes || '',
       tx.paymentMethod || 'cash', tx.location || '', tx.recordedBy || null,
-      normalizeBankName(tx.bank), resolvedSlip, JSON.stringify(tx.breakdown || {}),
-      Boolean(tx.isSettlement), tx.clientId || null
+      normalizeBankName(tx.bank), resolvedSlip, serializeBreakdown(tx.breakdown),
+      Boolean(tx.isSettlement), clientId
     ];
-    const { transaction, writtenShard } = await dbManager.executeShardWrite('insert-tx', async (writePool, shard) => {
+    const { transaction } = await dbManager.executeShardWrite('insert-tx', async (writePool, shard) => {
       const result = await writePool.query(query, values);
       return { transaction: result.rows[0], writtenShard: shard };
     });
-    if (writtenShard === dbManager.shardEntries[0]) {
-      dbManager.scheduleMirror(`upsert-tx-${transaction.id}`, () => dbManager.mirrorTransactionUpsert(transaction));
-    }
-    await cacheStore.bumpTxEpoch();
-    await cacheStore.set(`ali:tx:item:${transaction.id}`, transaction, 120);
+    dbManager.scheduleMirror(`upsert-tx-${transaction.id}`, () => dbManager.mirrorTransactionUpsert(transaction));
+    const nextEpoch = await cacheStore.bumpTxEpoch();
+    await cacheStore.set(`ali:tx:item:e${nextEpoch}:${transaction.id}`, transaction, 120);
     // The REST mutation is authoritative. Fetch latest note inventory and broadcast immediately.
     const noteInventory = await getCashNoteInventorySnapshot();
     publishTransactionEvent('add', { transaction: transactionForRealtime(transaction), noteInventory });
@@ -912,7 +970,8 @@ app.get('/api/transactions/:id', async (req, res) => {
     return res.status(400).json({ error: 'A valid transaction id is required.' });
   }
   await withDatabase(res, async () => {
-    const cacheKey = `ali:tx:item:${id}`;
+    const epoch = await cacheStore.getTxEpoch();
+    const cacheKey = `ali:tx:item:e${epoch}:${id}`;
     const cached = await cacheStore.get(cacheKey);
     if (cached) return res.json(cached);
 
@@ -934,6 +993,19 @@ app.put('/api/transactions/:id', async (req, res) => {
   if (!Number.isInteger(id) || id < 1) {
     return res.status(400).json({ error: 'A valid transaction id is required.' });
   }
+  const numericAmount = Number(tx.amount);
+  if (!Number.isFinite(numericAmount) || numericAmount < 0) {
+    return res.status(400).json({ error: 'A valid non-negative amount is required.' });
+  }
+  const txType = tx.type === 'debit' ? 'debit' : (tx.type === 'credit' || !tx.type ? 'credit' : null);
+  if (!txType) {
+    return res.status(400).json({ error: 'Invalid transaction type.' });
+  }
+  const isoDate = normalizeIsoDate(tx.date);
+  if (!isoDate) {
+    return res.status(400).json({ error: 'Invalid transaction date.' });
+  }
+
   await withDatabase(res, async () => {
     const resolvedSlip = await resolveIncomingSlip(tx.slip, `tx-${id}`);
     const query = `
@@ -950,17 +1022,17 @@ app.put('/api/transactions/:id', async (req, res) => {
         is_synced AS "isSynced", is_settlement AS "isSettlement", client_id AS "clientId"
     `;
     const values = [
-      tx.date || new Date().toISOString(), tx.manualDate || null, Number(tx.amount) || 0,
-      tx.type || 'credit', tx.company || null, tx.person || null, tx.notes || '',
+      isoDate, tx.manualDate || null, numericAmount,
+      txType, tx.company || null, tx.person || null, tx.notes || '',
       tx.paymentMethod || 'cash', tx.location || '', tx.recordedBy || null,
-      normalizeBankName(tx.bank), resolvedSlip, JSON.stringify(tx.breakdown || {}),
+      normalizeBankName(tx.bank), resolvedSlip, serializeBreakdown(tx.breakdown),
       Boolean(tx.isSettlement), tx.clientId || null, id
     ];
     const result = await dbManager.updateTransactionAcrossShards(id, query, values);
     if (result.rowCount === 0) return res.status(404).json({ error: 'Transaction not found.' });
     const transaction = result.rows[0];
-    await cacheStore.bumpTxEpoch();
-    await cacheStore.set(`ali:tx:item:${transaction.id}`, transaction, 120);
+    const nextEpoch = await cacheStore.bumpTxEpoch();
+    await cacheStore.set(`ali:tx:item:e${nextEpoch}:${transaction.id}`, transaction, 120);
     // Broadcast the committed PostgreSQL row and updated inventory together.
     const noteInventory = await getCashNoteInventorySnapshot();
     publishTransactionEvent('update', { transaction: transactionForRealtime(transaction), noteInventory });
@@ -977,8 +1049,9 @@ app.delete('/api/transactions/:id', async (req, res) => {
     const result = await dbManager.deleteTransactionAcrossShards(id);
     if (result.rowCount === 0) return res.status(404).json({ error: 'Transaction not found.' });
 
+    const epoch = await cacheStore.getTxEpoch();
     await cacheStore.bumpTxEpoch();
-    await cacheStore.del(`ali:tx:item:${id}`);
+    await cacheStore.del(`ali:tx:item:e${epoch}:${id}`);
     // Broadcast confirmed deletion together with updated inventory.
     const noteInventory = await getCashNoteInventorySnapshot();
     publishTransactionEvent('delete', { ids: [String(id)], noteInventory });
@@ -994,7 +1067,10 @@ app.get('/telegram/getFileUrl', async (req, res) => {
   if (tokens.length === 0) return res.status(503).json({ error: 'Telegram integration is not configured on the server.' });
   try {
     for (const botToken of tokens) {
-      const response = await fetch(`https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`);
+      const response = await fetch(
+        `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`,
+        { signal: AbortSignal.timeout(15_000) }
+      );
       const data = await response.json();
       if (data.ok && data.result?.file_path) {
         return res.json({ proxyUrl: `/telegram/fetchFile?fileId=${encodeURIComponent(fileId)}` });
@@ -1020,7 +1096,10 @@ app.get('/telegram/fetchFile', async (req, res) => {
         return res.status(400).json({ error: 'Invalid Telegram file request.' });
       }
       for (const botToken of tokens) {
-        const fileResponse = await fetch(`https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`);
+        const fileResponse = await fetch(
+          `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`,
+          { signal: AbortSignal.timeout(15_000) }
+        );
         const fileData = await fileResponse.json();
         if (fileData.ok && fileData.result?.file_path) {
           const filePath = String(fileData.result.file_path);
@@ -1034,7 +1113,12 @@ app.get('/telegram/fetchFile', async (req, res) => {
         }
       }
     } else if (requestedUrl) {
-      const parsed = new URL(decodeURIComponent(requestedUrl));
+      let parsed;
+      try {
+        parsed = new URL(decodeURIComponent(requestedUrl));
+      } catch {
+        return res.status(400).json({ error: 'Malformed upstream URL.' });
+      }
       const allowedHosts = new Set(['api.telegram.org', 'cdn.discordapp.com', 'media.discordapp.net']);
       if (parsed.protocol !== 'https:' || !allowedHosts.has(parsed.hostname)) {
         return res.status(400).json({ error: 'Upstream file host is not allowed.' });
@@ -1043,7 +1127,7 @@ app.get('/telegram/fetchFile', async (req, res) => {
     }
 
     if (!upstreamUrl) return res.status(404).json({ error: 'File was not found.' });
-    const telegramRes = await fetch(upstreamUrl);
+    const telegramRes = await fetch(upstreamUrl, { signal: AbortSignal.timeout(20_000) });
     if (!telegramRes.ok) {
       return res.status(telegramRes.status).json({ error: 'Failed to fetch from Telegram' });
     }
@@ -1062,12 +1146,11 @@ app.get('/telegram/fetchFile', async (req, res) => {
       'Content-Type': contentType,
       'Content-Disposition': 'inline',
       'Cache-Control': 'public, max-age=3600',
-      'Access-Control-Allow-Origin': '*',
     });
     res.send(Buffer.from(buffer));
   } catch (error) {
     console.error('Error in fetchFile proxy:', error);
-    res.status(500).json({ error: error.message });
+    res.status(502).json({ error: 'Unable to fetch upstream file.' });
   }
 });
 
@@ -1082,6 +1165,7 @@ app.post('/telegram/deleteMessage', async (req, res) => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
+      signal: AbortSignal.timeout(15_000),
     });
     const data = await response.json();
     return res.status(response.ok ? 200 : response.status).json(data);
@@ -1093,7 +1177,7 @@ app.post('/telegram/deleteMessage', async (req, res) => {
 
 app.post('/cloudinary/delete', async (req, res) => {
   const publicId = String(req.body?.publicId || '').trim();
-  if (!publicId) {
+  if (!publicId || !/^[A-Za-z0-9_./-]{1,256}$/.test(publicId) || publicId.includes('..')) {
     return res.status(400).json({ error: 'A valid Cloudinary publicId is required.' });
   }
 
@@ -1122,6 +1206,7 @@ app.post('/cloudinary/delete', async (req, res) => {
     const response = await fetch(destroyUrl, {
       method: 'POST',
       body: formData,
+      signal: AbortSignal.timeout(15_000),
     });
 
     const data = await response.json();
@@ -1137,7 +1222,7 @@ app.post('/cloudinary/delete', async (req, res) => {
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
-    origin: (origin, callback) => callback(null, true),
+    origin: (origin, callback) => callback(null, isOriginAllowed(origin)),
     methods: ['GET', 'POST'],
     credentials: false,
     allowedHeaders: ['Content-Type', 'Authorization'],
@@ -1154,18 +1239,18 @@ io.use(async (socket, next) => {
   try {
     await dbManager.ensureAnySchemaReady();
     const token = socket.handshake.auth?.token || socket.handshake.headers?.authorization?.replace(/^Bearer\s+/i, '');
-    if (token) {
-      try {
-        const user = await verifyFirebaseRequestToken(token);
-        if (user) socket.data.user = user;
-      } catch (authErr) {
-        console.warn('Socket token verification warning (continuing):', authErr.message);
-      }
+    if (!token) {
+      return next(new Error('Sign-in required.'));
     }
+    const user = await verifyFirebaseRequestToken(token);
+    if (!user) {
+      return next(new Error('Sign-in required.'));
+    }
+    socket.data.user = user;
     return next();
   } catch (error) {
-    console.error('Socket handshake error:', error);
-    return next();
+    console.warn('Socket authentication rejected:', error?.message || error);
+    return next(new Error('Authentication failed.'));
   }
 });
 
@@ -1214,27 +1299,6 @@ io.on('connection', (socket) => {
   });
 });
 
-// 7. Static Frontend & SPA Catch-all
-app.use(express.static(path.join(__dirname, '../dist'), {
-  maxAge: '1h',
-  setHeaders: (res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-  }
-}));
-
-app.get('*', (req, res) => {
-  res.sendFile(path.join(__dirname, '../dist/index.html'));
-});
-
-// Global error handler
-app.use((err, req, res, next) => {
-  console.error('Unhandled server error:', err);
-  if (res.headersSent) {
-    return next(err);
-  }
-  res.status(500).json({ error: err.message || 'Internal Server Error' });
-});
-
 let archiveInProgress = false;
 async function runSafeArchive(options = {}) {
   if (archiveInProgress) {
@@ -1263,10 +1327,14 @@ app.post('/api/admin/archive-month', requireAuth, async (req, res) => {
   if (dbManager.archiveEntries.length === 0) {
     return res.status(400).json({ error: 'ARCHIVE_DATABASE_URLS is not configured.' });
   }
+  const rawBeforeDateIso = req.body?.beforeDateIso ? String(req.body.beforeDateIso).trim() : null;
+  if (rawBeforeDateIso && (!/^\d{4}-\d{2}-\d{2}/.test(rawBeforeDateIso) || Number.isNaN(new Date(rawBeforeDateIso).getTime()))) {
+    return res.status(400).json({ error: 'beforeDateIso must be a valid ISO date string (YYYY-MM-DD...).' });
+  }
   try {
     const result = await runSafeArchive({
       month: req.body?.month || null,
-      beforeDateIso: req.body?.beforeDateIso || null,
+      beforeDateIso: rawBeforeDateIso,
       dryRun: Boolean(req.body?.dryRun),
     });
     return res.json(result);
@@ -1275,6 +1343,36 @@ app.post('/api/admin/archive-month', requireAuth, async (req, res) => {
     return res.status(500).json({ error: error?.message || 'Archive failed.' });
   }
 });
+
+// 7. Static Frontend & SPA Catch-all
+app.use(express.static(path.join(__dirname, '../dist'), {
+  maxAge: '1h',
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('index.html')) {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    }
+  },
+}));
+
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+app.get('*', (req, res) => {
+  res.sendFile(path.join(__dirname, '../dist/index.html'));
+});
+
+// Global error handler
+app.use((err, req, res, next) => {
+  console.error('Unhandled server error:', err);
+  if (res.headersSent) {
+    return next(err);
+  }
+  res.status(500).json({ error: 'Internal Server Error' });
+});
+
+let archiveStartupTimer = null;
+let archiveIntervalTimer = null;
 
 const PORT = process.env.PORT || 3001;
 server.listen(PORT, () => {
@@ -1289,7 +1387,24 @@ server.listen(PORT, () => {
         })
         .catch((err) => console.warn('⚠️ Auto-archive warning:', err?.message || err));
     };
-    setTimeout(triggerAutoArchive, 15_000);
-    setInterval(triggerAutoArchive, 12 * 3600 * 1000);
+    archiveStartupTimer = setTimeout(triggerAutoArchive, 15_000);
+    archiveIntervalTimer = setInterval(triggerAutoArchive, 12 * 3600 * 1000);
   }
 });
+
+function shutdownGracefully(signal) {
+  console.log(`🛑 Received ${signal}; closing server cleanly...`);
+  if (archiveStartupTimer) clearTimeout(archiveStartupTimer);
+  if (archiveIntervalTimer) clearInterval(archiveIntervalTimer);
+  server.close(async () => {
+    await Promise.allSettled([
+      dbManager.close(),
+      cacheStore.close(),
+    ]);
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 10_000).unref();
+}
+
+process.on('SIGTERM', () => shutdownGracefully('SIGTERM'));
+process.on('SIGINT', () => shutdownGracefully('SIGINT'));

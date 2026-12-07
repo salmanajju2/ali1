@@ -18,19 +18,35 @@ interface SlipImageProps {
   useIframeForPdf?: boolean;
 }
 
-// ─── Fetch PDF bytes via proxy ──────────────────────────────────────────────
-const fetchPdfBytes = async (telegramUrl: string): Promise<ArrayBuffer> => {
-  const proxyUrl = `${PROXY_SERVER}/telegram/fetchFile?url=${encodeURIComponent(telegramUrl)}`;
-  // ✅ 15s timeout — proxy server cold start se forever hang na ho
+// ─── Fetch PDF bytes directly or via proxy for Telegram/Discord ─────────────
+const fetchPdfBytes = async (pdfUrl: string): Promise<ArrayBuffer> => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const headers = new Headers();
-    const token = await refreshSessionToken();
-    if (token) headers.set('Authorization', `Bearer ${token}`);
-    const resp = await fetch(proxyUrl, { headers, credentials: 'omit', signal: controller.signal });
-    if (!resp.ok) throw new Error(`Proxy fetch failed: ${resp.status}`);
-    return resp.arrayBuffer();
+    let parsedHost = '';
+    try {
+      parsedHost = new URL(pdfUrl).hostname.toLowerCase();
+    } catch {
+      // Relative or non-URL string
+    }
+    const needsTelegramProxy =
+      parsedHost === 'api.telegram.org' ||
+      parsedHost === 'cdn.discordapp.com' ||
+      parsedHost === 'media.discordapp.net';
+
+    if (needsTelegramProxy) {
+      const proxyUrl = `${PROXY_SERVER}/telegram/fetchFile?url=${encodeURIComponent(pdfUrl)}`;
+      const headers = new Headers();
+      const token = await refreshSessionToken();
+      if (token) headers.set('Authorization', `Bearer ${token}`);
+      const resp = await fetch(proxyUrl, { headers, credentials: 'omit', signal: controller.signal });
+      if (!resp.ok) throw new Error(`Proxy fetch failed: ${resp.status}`);
+      return resp.arrayBuffer();
+    }
+
+    const directResp = await fetch(pdfUrl, { credentials: 'omit', signal: controller.signal });
+    if (!directResp.ok) throw new Error(`PDF fetch failed: ${directResp.status}`);
+    return directResp.arrayBuffer();
   } finally {
     clearTimeout(timer);
   }
@@ -279,7 +295,10 @@ const SlipImage: React.FC<SlipImageProps> = ({
           try {
             const bytes = await fetchPdfBytes(src);
             if (isMounted.current) setPdfBytes(bytes);
-          } catch (_) { /* ignore */ }
+          } catch (pdfErr) {
+            console.warn('Direct PDF fetch failed:', pdfErr);
+            if (isMounted.current) setHasError(true);
+          }
 
         } else {
           if (resolvedUrl.includes('res.cloudinary.com')) {
@@ -453,6 +472,13 @@ const SlipImage: React.FC<SlipImageProps> = ({
                 // ✅ PDF.js canvas render — APK mein 100% kaam karta hai
                 <div className="flex-1 overflow-y-auto rounded-xl bg-white">
                   <PdfCanvas pdfData={pdfBytes} className="w-full" />
+                </div>
+              ) : hasError ? (
+                <div className="flex-1 flex items-center justify-center">
+                  <div className="flex flex-col items-center gap-3 text-center">
+                    <p className="text-rose-400 text-xs uppercase tracking-widest font-black">PDF preview load nahi hua</p>
+                    <p className="text-white/60 text-xs">Neeche Download button se open kar sakte hain.</p>
+                  </div>
                 </div>
               ) : (
                 <div className="flex-1 flex items-center justify-center">

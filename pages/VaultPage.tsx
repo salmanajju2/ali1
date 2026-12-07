@@ -89,7 +89,7 @@ const VaultPage: React.FC = () => {
       if (bd && typeof bd === 'object') {
         for (const denomStr in bd) {
           const denom = parseInt(denomStr, 10);
-          const count = (bd as any)[denom] || 0;
+          const count = Number((bd as any)[denomStr] ?? (bd as any)[denom] ?? 0) || 0;
           if (DENOMINATIONS.includes(denom)) {
             if (tx.type === 'credit') {
               activityVault[denom] = (activityVault[denom] || 0) + count;

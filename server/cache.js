@@ -101,6 +101,9 @@ function createCacheStore(options = {}) {
       memoryMap.delete(key);
       return null;
     }
+    // Refresh insertion order for true LRU eviction
+    memoryMap.delete(key);
+    memoryMap.set(key, entry);
     return entry.valueJson;
   }
 
@@ -169,9 +172,12 @@ function createCacheStore(options = {}) {
         if (raw !== null && raw !== undefined) {
           const parsed = Number.parseInt(raw, 10);
           if (Number.isFinite(parsed) && parsed > 0) {
-            localTxEpoch = parsed;
+            // Never regress localTxEpoch backward if Redis restarted or missed an offline bump.
+            if (parsed > localTxEpoch) {
+              localTxEpoch = parsed;
+            }
             lastEpochFetchedAt = Date.now();
-            return parsed;
+            return localTxEpoch;
           }
         }
         await redis.set(TX_EPOCH_KEY, String(localTxEpoch), 'NX');

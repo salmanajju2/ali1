@@ -86,7 +86,7 @@ const CurrencyCounter: React.FC<CurrencyCounterProps> = ({ value, onChange }) =>
               ref={(input) => { inputRefs.current[denom] = input; }}
               type="text"
               inputMode="decimal"
-              pattern="[+-]?[0-9]*"
+              pattern="[-+]?[0-9]*"
               enterKeyHint={isLastDenomination ? 'done' : 'next'}
               value={visibleValue}
               placeholder=""

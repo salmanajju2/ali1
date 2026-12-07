@@ -154,23 +154,40 @@ async function archiveTransactionsToAiven({
   const targetEntry = selectedArchive.entry;
   const targetPool = targetEntry.pool;
   await dbManager.ensureEntrySchema(targetEntry);
-  await syncUsersAndSettings(primaryPool, targetPool);
 
-  // Fetch all matching IDs upfront so the batch is frozen and deterministic.
-  const idRes = await primaryPool.query(
-    `SELECT id FROM transactions WHERE ${whereSql} ORDER BY id ASC`,
-    whereParams
-  );
-  const archivedIds = idRes.rows.map((r) => Number(r.id));
-
-  // Temporarily disable change_log & touch_updated_at on archive DB so timestamps are preserved
-  // and archive insertion doesn't generate spurious change-log events, while keeping
-  // cash_note_inventory triggers active so newly archived rows increment Aiven's vault.
-  await targetPool.query('ALTER TABLE transactions DISABLE TRIGGER log_transactions_change');
-  await targetPool.query('ALTER TABLE transactions DISABLE TRIGGER touch_transactions_updated_at');
-
+  const lockClient = await primaryPool.connect();
+  let lockHeld = false;
   let uploadedSlips = 0;
+  let archivedIds = [];
+  let dstVerify = null;
+
   try {
+    const lockRes = await lockClient.query(`SELECT pg_try_advisory_lock(91827364) AS locked`).catch(() => ({ rows: [] }));
+    if (lockRes.rows?.[0]?.locked === false) {
+      throw new Error('Another archive job holds the database lock. Skipping concurrent run.');
+    }
+    lockHeld = lockRes.rows?.[0]?.locked === true;
+
+    await syncUsersAndSettings(primaryPool, targetPool);
+
+    // Fetch all matching IDs upfront so the batch is frozen and deterministic.
+    const idRes = await primaryPool.query(
+      `SELECT id FROM transactions WHERE ${whereSql} ORDER BY id ASC`,
+      whereParams
+    );
+    archivedIds = idRes.rows.map((r) => Number(r.id));
+    if (archivedIds.length === 0) {
+      return {
+        ok: true,
+        archivedCount: 0,
+        dryRun: false,
+        rangeStart,
+        rangeEnd,
+        message: 'No closed-month transactions found on Neon to archive.',
+      };
+    }
+
+    const preparedBatches = [];
     for (let offset = 0; offset < archivedIds.length; offset += 100) {
       const sliceIds = archivedIds.slice(offset, offset + 100);
       const batchRes = await primaryPool.query(
@@ -213,71 +230,117 @@ async function archiveTransactionsToAiven({
           `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, $${base + 8}, $${base + 9}, $${base + 10}, $${base + 11}, $${base + 12}, $${base + 13}, $${base + 14}::jsonb, $${base + 15}, $${base + 16}, $${base + 17}, $${base + 18}, $${base + 19})`
         );
       }
+      preparedBatches.push({ values, placeholders });
+    }
 
-      await targetPool.query(
-        `INSERT INTO transactions (
-           id, date, manual_date, amount, type, company, person, notes, payment_method,
-           location, recorded_by, bank, slip, breakdown, is_synced, is_settlement,
-           client_id, created_at, updated_at
-         ) VALUES ${placeholders.join(', ')}
-         ON CONFLICT (id) DO NOTHING`,
-        values
+    // Write prepared batches inside a single transaction with session-local GUC flags
+    // so change_log & updated_at preservation never require ACCESS EXCLUSIVE table locks.
+    const targetClient = typeof targetPool.connect === 'function' ? await targetPool.connect() : null;
+    const runTargetQuery = (sql, params) => (targetClient ? targetClient.query(sql, params) : targetPool.query(sql, params));
+    try {
+      if (targetClient) {
+        await runTargetQuery('BEGIN');
+      }
+      await runTargetQuery(`SET LOCAL app.skip_change_log = 'on'`).catch(() => {});
+      await runTargetQuery(`SET LOCAL app.preserve_updated_at = 'on'`).catch(() => {});
+
+      for (const { values, placeholders } of preparedBatches) {
+        await runTargetQuery(
+          `INSERT INTO transactions (
+             id, date, manual_date, amount, type, company, person, notes, payment_method,
+             location, recorded_by, bank, slip, breakdown, is_synced, is_settlement,
+             client_id, created_at, updated_at
+           ) VALUES ${placeholders.join(', ')}
+           ON CONFLICT (id) DO UPDATE SET
+             date = EXCLUDED.date,
+             manual_date = EXCLUDED.manual_date,
+             amount = EXCLUDED.amount,
+             type = EXCLUDED.type,
+             company = EXCLUDED.company,
+             person = EXCLUDED.person,
+             notes = EXCLUDED.notes,
+             payment_method = EXCLUDED.payment_method,
+             location = EXCLUDED.location,
+             recorded_by = EXCLUDED.recorded_by,
+             bank = EXCLUDED.bank,
+             slip = COALESCE(EXCLUDED.slip, transactions.slip),
+             breakdown = EXCLUDED.breakdown,
+             is_settlement = EXCLUDED.is_settlement,
+             client_id = EXCLUDED.client_id,
+             updated_at = EXCLUDED.updated_at`,
+          values
+        );
+      }
+
+      await runTargetQuery(
+        `SELECT setval(pg_get_serial_sequence('transactions', 'id'), COALESCE((SELECT MAX(id) FROM transactions), 1), true)`
+      );
+      const maxChangeRes = await primaryPool.query(
+        `SELECT COALESCE(MAX(change_id), 0)::BIGINT AS max_change_id FROM transaction_change_log`
+      ).catch(() => ({ rows: [{ max_change_id: 0 }] }));
+      const maxChangeId = Number(maxChangeRes.rows?.[0]?.max_change_id) || 0;
+      if (maxChangeId > 0) {
+        await runTargetQuery(
+          `SELECT setval(pg_get_serial_sequence('transaction_change_log', 'change_id'), GREATEST(COALESCE((SELECT MAX(change_id) FROM transaction_change_log), 0), $1), true)`,
+          [maxChangeId]
+        ).catch(() => {});
+      }
+
+      if (targetClient) {
+        await runTargetQuery('COMMIT');
+      }
+    } catch (err) {
+      if (targetClient) {
+        await runTargetQuery('ROLLBACK').catch(() => {});
+      }
+      throw err;
+    } finally {
+      if (targetClient) targetClient.release();
+    }
+
+    // Verify exact row count & monetary sum on Archive DB before deleting from Neon.
+    const [srcVerify, dstVerifyRes] = await Promise.all([
+      primaryPool.query(
+        `SELECT COUNT(*)::BIGINT AS cnt, ROUND(COALESCE(SUM(amount), 0)::numeric, 2)::TEXT AS total
+         FROM transactions WHERE id = ANY($1::int[])`,
+        [archivedIds]
+      ),
+      targetPool.query(
+        `SELECT COUNT(*)::BIGINT AS cnt, ROUND(COALESCE(SUM(amount), 0)::numeric, 2)::TEXT AS total
+         FROM transactions WHERE id = ANY($1::int[])`,
+        [archivedIds]
+      ),
+    ]);
+    dstVerify = dstVerifyRes;
+
+    if (
+      srcVerify.rows[0].cnt !== dstVerify.rows[0].cnt ||
+      srcVerify.rows[0].total !== dstVerify.rows[0].total
+    ) {
+      throw new Error(
+        `Archive verification mismatch before Neon cleanup: source=${JSON.stringify(srcVerify.rows[0])}, archive=${JSON.stringify(dstVerify.rows[0])}`
       );
     }
 
-    await targetPool.query(
-      `SELECT setval(pg_get_serial_sequence('transactions', 'id'), COALESCE((SELECT MAX(id) FROM transactions), 1), true)`
-    );
-  } finally {
-    await targetPool.query('ALTER TABLE transactions ENABLE TRIGGER log_transactions_change').catch(() => {});
-    await targetPool.query('ALTER TABLE transactions ENABLE TRIGGER touch_transactions_updated_at').catch(() => {});
-  }
-
-  // Verify exact row count & monetary sum on Archive DB before deleting from Neon.
-  const [srcVerify, dstVerify] = await Promise.all([
-    primaryPool.query(
-      `SELECT COUNT(*)::BIGINT AS cnt, ROUND(COALESCE(SUM(amount), 0)::numeric, 2)::TEXT AS total
-       FROM transactions WHERE id = ANY($1::int[])`,
-      [archivedIds]
-    ),
-    targetPool.query(
-      `SELECT COUNT(*)::BIGINT AS cnt, ROUND(COALESCE(SUM(amount), 0)::numeric, 2)::TEXT AS total
-       FROM transactions WHERE id = ANY($1::int[])`,
-      [archivedIds]
-    ),
-  ]);
-
-  if (
-    srcVerify.rows[0].cnt !== dstVerify.rows[0].cnt ||
-    srcVerify.rows[0].total !== dstVerify.rows[0].total
-  ) {
-    throw new Error(
-      `Archive verification mismatch before Neon cleanup: source=${JSON.stringify(srcVerify.rows[0])}, archive=${JSON.stringify(dstVerify.rows[0])}`
-    );
-  }
-
-  // Delete archived rows from Neon inside a single transaction while temporarily disabling
-  // log_transactions_change (so connected APKs do NOT treat archived rows as deleted),
-  // leaving cash_note_inventory triggers ON so Neon Vault decrements by the exact amount moved to Aiven.
-  const client = await primaryPool.connect();
-  try {
-    await client.query('BEGIN');
-    await client.query('ALTER TABLE transactions DISABLE TRIGGER log_transactions_change');
-    await client.query('DELETE FROM transactions WHERE id = ANY($1::int[])', [archivedIds]);
-    await client.query('ALTER TABLE transactions ENABLE TRIGGER log_transactions_change');
-    await client.query('COMMIT');
+    // Delete archived rows from Neon inside a single transaction while setting session-local
+    // app.skip_change_log = 'on' (so connected APKs do NOT treat archived rows as deleted),
+    // leaving cash_note_inventory triggers ON so Neon Vault decrements by the exact amount moved to Aiven.
+    await lockClient.query('BEGIN');
+    await lockClient.query(`SET LOCAL app.skip_change_log = 'on'`);
+    await lockClient.query('DELETE FROM transactions WHERE id = ANY($1::int[])', [archivedIds]);
+    await lockClient.query('COMMIT');
   } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
-    await client.query('ALTER TABLE transactions ENABLE TRIGGER log_transactions_change').catch(() => {});
+    await lockClient.query('ROLLBACK').catch(() => {});
     throw err;
   } finally {
-    client.release();
+    if (lockHeld) {
+      await lockClient.query(`SELECT pg_advisory_unlock(91827364)`).catch(() => {});
+    }
+    lockClient.release();
   }
 
-  // Reclaim dead tuple space on Neon.
-  await primaryPool.query('VACUUM FULL transactions').catch(() =>
-    primaryPool.query('VACUUM ANALYZE transactions').catch(() => {})
-  );
+  // Reclaim dead tuple visibility/stats without an ACCESS EXCLUSIVE table lock.
+  await primaryPool.query('VACUUM ANALYZE transactions').catch(() => {});
 
   dbManager.invalidateDateBoundsCache();
   if (cacheStore) {

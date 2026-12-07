@@ -1,14 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 const require = createRequire(import.meta.url);
 const { Pool } = require('./node_modules/pg');
 const { createMultiDbManager } = require('./multiDb');
 const { archiveTransactionsToAiven } = require('./archiveService');
 
 function loadDotEnv() {
-  const envPath = path.resolve(process.cwd(), '.env');
+  const envPath = path.resolve(__dirname, '..', '.env');
   if (!fs.existsSync(envPath)) return;
   for (const rawLine of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
     const line = rawLine.trim();

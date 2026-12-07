@@ -84,6 +84,34 @@ test('verifyFirebaseTokenPublic rejects malformed, expired, and tampered tokens 
       () => auth.verifyFirebaseTokenPublic(`${parts[0]}.${tamperedPayload}.${parts[2]}`),
       (err) => err.code === 'auth/argument-error' && getAuthErrorStatus(err) === 401
     );
+
+    const forgedNoKid = `${Buffer.from(JSON.stringify({ alg: 'none' })).toString('base64url')}.${Buffer.from(JSON.stringify({
+      sub: 'admin-1',
+      email: 'ansaris1401@gmail.com',
+      iss: 'https://securetoken.google.com/ali-enterprises-21c89',
+      aud: 'ali-enterprises-21c89',
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    })).toString('base64url')}.sig`;
+    await assert.rejects(
+      () => auth.verifyFirebaseTokenPublic(forgedNoKid),
+      (err) => err.code === 'auth/argument-error' && getAuthErrorStatus(err) === 401
+    );
+
+    const wrongIssuerToken = signJwt(
+      { alg: 'RS256', kid: 'kid-1' },
+      {
+        sub: 'uid-123',
+        email: 'user@example.com',
+        iss: 'https://securetoken.google.com/other-project',
+        aud: 'other-project',
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      },
+      privateKey
+    );
+    await assert.rejects(
+      () => auth.verifyFirebaseTokenPublic(wrongIssuerToken),
+      (err) => err.code === 'auth/argument-error' && getAuthErrorStatus(err) === 401
+    );
   } finally {
     await cacheStore.close();
   }

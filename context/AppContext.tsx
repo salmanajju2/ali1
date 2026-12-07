@@ -294,6 +294,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
   // The PostgreSQL inventory is the authoritative all-history vault for the
   // administrator. Other users retain their privacy-scoped local calculation.
   const [databaseVault, setDatabaseVault] = useState<NoteCounts | null>(null);
+  const [hasFullHistoryLoaded, setHasFullHistoryLoaded] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const isSubmittingRef = useRef(false);
 
@@ -362,14 +363,14 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     pendingDeleteFlushInProgressRef.current = true;
     const confirmedIds: string[] = [];
     try {
-      console.log(`📤 Replaying ${realIds.length} queued deletion(s) to Aiven PostgreSQL...`);
+      console.log(`📤 Replaying ${realIds.length} queued deletion(s) to PostgreSQL...`);
       for (const id of realIds) {
         const deleted = await aivenDatabase.deleteTransaction(id);
         if (deleted) {
           confirmedIds.push(id);
-          console.log(`✅ Queued Aiven PostgreSQL delete confirmed: ${id}`);
+          console.log(`✅ Queued PostgreSQL delete confirmed: ${id}`);
         } else {
-          console.warn(`⚠️ Queued Aiven PostgreSQL delete still pending: ${id}`);
+          console.warn(`⚠️ Queued PostgreSQL delete still pending: ${id}`);
         }
       }
 
@@ -732,7 +733,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     }
 
     transactionsForBank.forEach(tx => {
-      const bankKey = tx.bank === '7902099709' ? 'LAXMAN' : tx.bank;
+      const bankKey = normalizeBankName(tx.bank)?.toUpperCase();
       if (bankKey) {
         let isIn = false;
         if (tx.paymentMethod === 'upi') {
@@ -818,27 +819,24 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     return aivenDatabase.getUserCashNoteInventory(getUserIdentityKeys(currentUser))
       .then(inventory => {
         const counts = inventory?.counts;
-        if (counts && typeof counts === 'object' && Object.values(counts).some(v => Number(v) !== 0)) {
+        if (counts && typeof counts === 'object') {
           setDatabaseVault({ ...initializeVault(), ...counts });
         }
       })
       .catch(error => console.warn('Cash note inventory refresh failed:', error));
   };
 
-  // ✅ Vault fast update: Web client pe cash breakdown live calculate hota hai (0 delay)
-  // Agar calculatedVault mein notes hain, toh hamesha calculatedVault use hota hai (kabhi 0 se overwrite nahi hota).
-  // Server databaseVault tabhi use hota hai jab server pe valid non-zero counts hon aur local transactions empty hon.
+  // ✅ Vault fast update: Full history load hone par local calculatedVault exact hai (0ms optimistic updates).
+  // Jab tak fresh device par full history background mein load ho rahi hai, server databaseVault use karo.
   const vault = useMemo(() => {
-    const hasCalculatedNotes = Object.values(calculatedVault).some(count => count !== 0);
-    if (hasCalculatedNotes) {
+    if (hasFullHistoryLoaded) {
       return calculatedVault;
     }
-    const hasDatabaseNotes = databaseVault && Object.values(databaseVault).some(count => count !== 0);
-    if (hasDatabaseNotes) {
+    if (databaseVault !== null) {
       return { ...initializeVault(), ...databaseVault };
     }
     return calculatedVault;
-  }, [databaseVault, calculatedVault]);
+  }, [databaseVault, calculatedVault, hasFullHistoryLoaded]);
   const bankBalances = useMemo(() => recalculateBankBalances(allTransactions), [allTransactions, recalculateBankBalances]);
 
   const personNames = useMemo(() => {
@@ -855,7 +853,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
 
     setSyncStatus('syncing');
     try {
-      console.log('🔄 Starting manual sync with Aiven PostgreSQL...');
+      console.log('🔄 Starting manual sync with PostgreSQL...');
 
       const queuedDeleteResult = await flushPendingDeletes();
       if (queuedDeleteResult.confirmedIds.length > 0) {
@@ -934,7 +932,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       }
 
       // Step 3: Aiven PostgreSQL se incremental/full fetch depending on local data
-      console.log('📥 Fetching latest data from Aiven PostgreSQL...');
+      console.log('📥 Fetching latest data from PostgreSQL...');
 
       const numericIds = localTransactions
         .map(tx => parseInt(tx.id))
@@ -1024,7 +1022,10 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       // Isliye yahan safely clear kar sakte hain jab pehle user tha.
       if (currentUserUidRef.current !== null) {
         console.log('\ud83d\udd12 Genuine logout detected in AppContext. Clearing UI state...');
+        realtimeSync.disconnect();
         setAllTransactions([]);
+        setDatabaseVault(null);
+        setHasFullHistoryLoaded(false);
         setDatabaseConnected(false);
         setSyncStatus('idle');
         // \u274c IndexedDB clear mat karo — next login ke liye local data preserve karo
@@ -1038,6 +1039,8 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     if (currentUserUidRef.current !== null && currentUserUidRef.current !== currentUser.uid) {
       console.log('🔄 Account switched! Clearing previous user data...');
       setAllTransactions([]);
+      setDatabaseVault(null);
+      setHasFullHistoryLoaded(false);
       setDatabaseConnected(false);
       setSyncStatus('idle');
       syncInProgressRef.current = false;
@@ -1051,7 +1054,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     if (hasInitialLoadRun.current) return; // Already ran — skip
     hasInitialLoadRun.current = true;
 
-    // App open hone par SIRF EK BAAR Aiven PostgreSQL se sync karo
+    // App open hone par SIRF EK BAAR PostgreSQL se sync karo
     const initialLoad = async () => {
       setSyncStatus('syncing');
       try {
@@ -1066,15 +1069,18 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         if (localTransactions && localTransactions.length > 0) {
           const sortedLocal = sortTransactionsByDate(filterDeletedIds(localTransactions));
           setAllTransactions(sortedLocal);
+          if (localTransactions.length > 1000) {
+            setHasFullHistoryLoaded(true);
+          }
           console.log(`✅ LocalDB se ${sortedLocal.length} transactions loaded.`);
         }
 
         // Step 2: The first network response is deliberately bounded. Existing
         // IndexedDB data is shown above immediately; a new APK receives only the
-        // newest slice instead of waiting for all 10,616 rows to deserialize.
+        // newest slice first, then walks older Neon + Archive pages quietly in background.
         aivenDatabase.initializeDatabase().catch(e => console.warn('DB init error (background):', e));
         void syncSharedSettings();
-        console.log('📥 Initial Sync: fetching the newest 1,000 Aiven PostgreSQL records.');
+        console.log('📥 Initial Sync: fetching the newest 1,000 PostgreSQL records.');
         const fetched: Transaction[] = await aivenDatabase.getRecentTransactions(1_000);
         // Seven rows only: this never delays the first transaction screen.
         void refreshScopedDatabaseVault();
@@ -1106,11 +1112,49 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
             void refreshScopedDatabaseVault();
           }
 
+          if (fetched.length < 1_000) {
+            setHasFullHistoryLoaded(true);
+          } else if (localTransactions.length <= 1_000) {
+            // Quietly walk remaining Neon + Archive pages so all balances & vault match full history
+            const sessionUid = currentUser.uid;
+            void (async () => {
+              try {
+                let cursorId = fetched[fetched.length - 1]?.id;
+                while (cursorId && currentUserUidRef.current === sessionUid) {
+                  const page = await aivenDatabase.getTransactionPage(1_000, cursorId);
+                  if (currentUserUidRef.current !== sessionUid || page.length === 0) break;
+                  const normalizedPage = page.map(tx => normalizeTransactionBank({ ...tx, isSynced: true }));
+                  const safePage = normalizedPage.filter(tx => !pendingDeleteIdsRef.current.has(String(tx.id)));
+                  if (safePage.length > 0) {
+                    await localDB.saveTransactions(safePage).catch(() => {});
+                    setAllTransactions(prev => {
+                      const localPriority = new Set([...pendingUpdateIdsRef.current, ...pendingDeleteIdsRef.current]);
+                      const merged = new Map<string, Transaction>();
+                      prev.forEach(tx => merged.set(String(tx.id), tx));
+                      safePage.forEach(tx => {
+                        const key = String(tx.id);
+                        if (!localPriority.has(key) && !merged.has(key)) merged.set(key, tx);
+                      });
+                      return sortTransactionsByDate(filterDeletedIds(deduplicateTransactions([...merged.values()])));
+                    });
+                  }
+                  if (page.length < 1_000) break;
+                  cursorId = page[page.length - 1]?.id;
+                }
+                if (currentUserUidRef.current === sessionUid) {
+                  setHasFullHistoryLoaded(true);
+                }
+              } catch (walkErr) {
+                console.warn('Background full-history walk paused:', walkErr);
+              }
+            })();
+          }
         } else {
-          console.log('ℹ️ No recent records returned from Aiven PostgreSQL. Using local data.');
+          console.log('ℹ️ No recent records returned from PostgreSQL. Using local data.');
           if (localTransactions.length > 0) {
             setAllTransactions(sortTransactionsByDate(filterDeletedIds(localTransactions)));
           }
+          setHasFullHistoryLoaded(true);
         }
 
         setSyncStatus('success');
@@ -1228,12 +1272,18 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         const lastSyncTs = localStorage.getItem(lastSyncKey) || new Date(Date.now() - 30 * 60 * 1000).toISOString();
         const fetchStartTime = new Date().toISOString();
 
-        const [fetchedRecent, fetchedModified] = await Promise.all([
+        const [recentSettled, modifiedSettled] = await Promise.allSettled([
           aivenDatabase.getRecentTransactions(500),
           aivenDatabase.getTransactionsModifiedSince(lastSyncTs),
         ]);
-
-        localStorage.setItem(lastSyncKey, fetchStartTime);
+        const fetchedRecent = recentSettled.status === 'fulfilled' ? recentSettled.value : [];
+        const fetchedModified = modifiedSettled.status === 'fulfilled' ? modifiedSettled.value : [];
+        if (recentSettled.status === 'rejected') {
+          throw recentSettled.reason;
+        }
+        if (modifiedSettled.status === 'fulfilled') {
+          localStorage.setItem(lastSyncKey, fetchStartTime);
+        }
 
         // Merge recent and modified records uniquely
         const txMap = new Map<string, any>();
@@ -1287,7 +1337,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         setDatabaseConnected(true);
       } catch (error) {
         setDatabaseConnected(false);
-        console.error('Full Aiven PostgreSQL refresh failed:', error);
+        console.error('Full PostgreSQL refresh failed:', error);
       } finally {
         syncInProgressRef.current = false;
 
@@ -1532,8 +1582,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
 
   const addTransaction = useCallback(async (newTransactionData: Omit<Transaction, 'id'> & { manualDate?: string }) => {
     if (isSubmittingRef.current || isSubmitting) {
-      console.warn("Submission in progress. Please wait.");
-      return;
+      throw new Error("Another submission is already in progress. Please wait.");
     }
 
     try {
@@ -1617,6 +1666,12 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
           if (!serverId) {
             // The unsynced local transaction remains durable and will be retried by sync.
             setDatabaseConnected(false);
+            return;
+          }
+
+          if (pendingDeleteIdsRef.current.has(newTransaction.id) || pendingDeleteIdsRef.current.has(String(serverId))) {
+            await aivenDatabase.deleteTransaction(serverId).catch(() => {});
+            await localDB.deleteTransaction(newTransaction.id).catch(() => {});
             return;
           }
 
@@ -1763,7 +1818,10 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
   }, [isSubmitting, databaseConnected]);
 
   const settleBankBalance = useCallback(async (sourceBank: string, targetBank: string, amount: number, recordedBy: string, location: string, service?: string) => {
-    if (amount <= 0 || isSubmitting) return;
+    if (amount <= 0) return;
+    if (isSubmittingRef.current || isSubmitting) {
+      throw new Error('Another transfer is already in progress. Please wait.');
+    }
 
     setIsSubmitting(true);
     isSubmittingRef.current = true;
@@ -1894,6 +1952,13 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     // Save flow tabhi successful mana jayega jab PostgreSQL PUT confirm ho.
     // Edit page is promise ko await karta hai, isliye false-success redirect nahi hoga.
     await (async () => {
+      // Wait briefly if this temp_ transaction is still actively being uploaded by addTransaction
+      let waitSteps = 0;
+      while (activeProcessingTransactionIdsRef.current.has(optimisticUpdate.id) && waitSteps < 20) {
+        await new Promise(resolve => setTimeout(resolve, 250));
+        waitSteps += 1;
+      }
+
       activeProcessingTransactionIdsRef.current.add(optimisticUpdate.id);
       try {
         // Working copy banao — original React state object ko mutate mat karo.
@@ -1963,7 +2028,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
           await localDB.saveTransaction(unsyncedUpdate);
           setAllTransactions(prev => prev.map(tx => String(tx.id) === String(unsyncedUpdate.id) ? unsyncedUpdate : tx));
           setDatabaseConnected(false);
-          console.log(`📴 Offline update saved locally; queued for Aiven PostgreSQL sync upon reconnect.`);
+          console.log(`📴 Offline update saved locally; queued for PostgreSQL sync upon reconnect.`);
           // Graceful success for offline edit — do not throw error so user workflow is uninterrupted.
           return;
         }
@@ -2051,12 +2116,12 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         setDatabaseConnected(false);
         console.log(`📴 ${queuedDeleteResult.pendingIds.length} deletion(s) remain queued for the next reconnect.`);
       } else if (queuedDeleteResult.confirmedIds.length > 0) {
-        console.log(`✅ Aiven PostgreSQL delete confirmed for ${queuedDeleteResult.confirmedIds.length} transaction(s).`);
+        console.log(`✅ PostgreSQL delete confirmed for ${queuedDeleteResult.confirmedIds.length} transaction(s).`);
         lastFetchTimeRef.current = 0;
       }
     } catch (error) {
       setDatabaseConnected(false);
-      console.warn('Aiven deletion request failed; delete intent remains queued:', error);
+      console.warn('PostgreSQL deletion request failed; delete intent remains queued:', error);
     }
   }, [flushPendingDeletes]);
 

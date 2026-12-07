@@ -224,7 +224,7 @@ const GroupPersonHistoryPage: React.FC = () => {
     }
 
     return { transactions: txsWithBalance };
-  }, [transactions, decodedPersonName]);
+  }, [transactions, decodedPersonName, user, userIdentityKeys]);
 
   const filteredData = useMemo(() => {
     let filtered = personData.transactions;
@@ -233,7 +233,7 @@ const GroupPersonHistoryPage: React.FC = () => {
       filtered = filtered.filter(tx => new Date(tx.date).getTime() >= startDay.getTime());
     }
     if (toDate) {
-      const endDay = new Date(toDate + 'T23:59:59');
+      const endDay = new Date(toDate + 'T23:59:59.999');
       filtered = filtered.filter(tx => new Date(tx.date).getTime() <= endDay.getTime());
     }
 

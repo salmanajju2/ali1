@@ -233,7 +233,7 @@ const CompanyHistoryPage: React.FC = () => {
 
       const userEmail = user?.email?.toLowerCase();
       const userName = user?.displayName?.toLowerCase();
-      const txRecorder = tx.recordedBy.toLowerCase();
+      const txRecorder = (tx.recordedBy || '').toLowerCase();
       
       return txRecorder.includes(userEmail || '___') || 
              txRecorder.includes(userName || '___') ||
@@ -252,7 +252,7 @@ const CompanyHistoryPage: React.FC = () => {
       txsWithBalance.unshift({ ...tx, closingBalance: currentBalance });
     }
     return txsWithBalance;
-  }, [transactions, decodedCompanyName, locationFilter]);
+  }, [transactions, decodedCompanyName, locationFilter, user]);
 
   const companyLocation = companyTransactions.length > 0 ? companyTransactions[0].location : '';
 
@@ -351,7 +351,7 @@ const CompanyHistoryPage: React.FC = () => {
 
   useEffect(() => {
     setVisibleCount(TRANSACTIONS_PER_PAGE);
-  }, [searchTerm, filterYear, filterMonth, filterDay, filterType, showAllDates, companyTransactions]);
+  }, [decodedCompanyName, locationFilter, searchTerm, filterYear, filterMonth, filterDay, filterType, filterSubCompany, showAllDates]);
 
 
   const filteredSummary = useMemo(() => {
@@ -452,6 +452,10 @@ const CompanyHistoryPage: React.FC = () => {
       .reduce((sum, tx) => sum + tx.amount, 0);
 
     const forwardAmount = totalCredit - totalDebit;
+    if (forwardAmount === 0) {
+      alert('Net balance for the selected day is ₹0. Nothing to forward.');
+      return;
+    }
 
     const debitTransaction = {
       amount: Math.abs(forwardAmount),

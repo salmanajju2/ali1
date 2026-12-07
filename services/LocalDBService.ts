@@ -5,6 +5,7 @@ const STORE_NAME = 'transactions';
 class IndexedDBService {
   private static instance: IndexedDBService;
   private db: IDBDatabase | null = null;
+  private openPromise: Promise<IDBDatabase> | null = null;
 
   public static getInstance(): IndexedDBService {
     if (!IndexedDBService.instance) {
@@ -31,8 +32,9 @@ class IndexedDBService {
 
   private async getDB(): Promise<IDBDatabase> {
     if (this.db) return this.db;
+    if (this.openPromise) return this.openPromise;
 
-    return new Promise((resolve, reject) => {
+    this.openPromise = new Promise<IDBDatabase>((resolve, reject) => {
       // Version number explicitly pass mat karo. Purane APK ya web build ne agar
       // is database ko higher version par upgrade kiya ho, lower version request
       // `VersionError` deta hai aur edit/save block ho jata hai. Current existing
@@ -62,15 +64,19 @@ class IndexedDBService {
         this.db!.onversionchange = () => {
           this.db?.close();
           this.db = null;
+          this.openPromise = null;
         };
         resolve(this.db!);
       };
 
       request.onerror = (event: any) => {
         console.error('IndexedDB error:', event.target.error);
+        this.openPromise = null;
         reject(event.target.error);
       };
     });
+
+    return this.openPromise;
   }
 
   public async saveTransaction(transaction: Transaction): Promise<void> {
@@ -78,10 +84,11 @@ class IndexedDBService {
     return new Promise((resolve, reject) => {
       const transactionObj = db.transaction([STORE_NAME], 'readwrite');
       const store = transactionObj.objectStore(STORE_NAME);
-      const request = store.put(transaction);
+      store.put(transaction);
 
-      request.onsuccess = () => resolve();
-      request.onerror = (event: any) => reject(event.target.error);
+      transactionObj.oncomplete = () => resolve();
+      transactionObj.onerror = (event: any) => reject(event.target.error);
+      transactionObj.onabort = (event: any) => reject(event.target.error || new Error('IndexedDB transaction aborted'));
     });
   }
 
@@ -156,15 +163,17 @@ class IndexedDBService {
   }
 
   public async clearAndRepopulateTransactions(transactions: Transaction[]): Promise<void> {
-    await this.clearTransactions();
-    // Empty array case: sirf clear karo, kuch add karna nahi
-    if (transactions.length === 0) return;
+    if (transactions.length === 0) {
+      await this.clearTransactions();
+      return;
+    }
 
     const db = await this.getDB();
     return new Promise((resolve, reject) => {
       const transactionObj = db.transaction([STORE_NAME], 'readwrite');
       const store = transactionObj.objectStore(STORE_NAME);
-      
+      store.clear();
+
       try {
         transactions.forEach(tx => {
           if (!tx || !tx.id) {
@@ -175,12 +184,17 @@ class IndexedDBService {
         });
       } catch (e) {
         console.error('❌ Error during batch put in IndexedDB:', e);
+        transactionObj.abort();
+        return;
       }
 
       transactionObj.oncomplete = () => resolve();
       transactionObj.onerror = (event: any) => {
         console.error('❌ IndexedDB Transaction Error:', event.target.error);
         reject(event.target.error);
+      };
+      transactionObj.onabort = (event: any) => {
+        reject(event.target.error || new Error('IndexedDB batch update aborted'));
       };
     });
   }

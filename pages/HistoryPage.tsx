@@ -111,6 +111,7 @@ const HistoryPage: React.FC = () => {
 
     const targetDate = new Date(forwardDate);
     const transactionsToForward = mainHistoryTransactions.filter(tx => {
+      if (tx.location !== forwardLocation) return false;
       const txDate = new Date(tx.date);
       return (
         txDate.getFullYear() === targetDate.getFullYear() &&
@@ -387,6 +388,7 @@ const HistoryPage: React.FC = () => {
 
     const targetDate = new Date(forwardDate);
     const targetTxs = mainHistoryTransactions.filter(tx => {
+      if (forwardLocation && tx.location !== forwardLocation) return false;
       const txDate = new Date(tx.date);
       return (
         txDate.getFullYear() === targetDate.getFullYear() &&
@@ -398,7 +400,7 @@ const HistoryPage: React.FC = () => {
     const credit = targetTxs.filter(tx => tx.type === 'credit').reduce((sum, tx) => sum + tx.amount, 0);
     const debit = targetTxs.filter(tx => tx.type === 'debit').reduce((sum, tx) => sum + tx.amount, 0);
     return { net: credit - debit, credit, debit };
-  }, [mainHistoryTransactions, forwardDate]);
+  }, [mainHistoryTransactions, forwardDate, forwardLocation]);
 
   const handleSelect = (id: string) => {
     setSelectedIds(prev => prev.includes(id) ? prev.filter(i => i !== id) : [...prev, id]);
@@ -512,7 +514,7 @@ const HistoryPage: React.FC = () => {
             </button>
             {filterCompany !== 'all' && (
               <Link
-                to={`/report/${encodeURIComponent(filterCompany)}?location=${filterLocation}&type=${filterType}&search=${searchTerm}&showAllDates=${showAllDates}&year=${filterYear}&month=${filterMonth}&day=${filterDay}`}
+                to={`/report/${encodeURIComponent(filterCompany)}?location=${encodeURIComponent(filterLocation)}&type=${encodeURIComponent(filterType)}&search=${encodeURIComponent(searchTerm)}&showAllDates=${encodeURIComponent(String(showAllDates))}&year=${encodeURIComponent(filterYear)}&month=${encodeURIComponent(filterMonth)}&day=${encodeURIComponent(filterDay)}`}
                 className="flex items-center gap-2 px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all"
                 style={{background:'#FFF1F2',border:'1px solid #FECDD3',color:'#E11D48'}}
               >
@@ -814,7 +816,7 @@ const HistoryPage: React.FC = () => {
               </div>
             </div>
 
-            {totals.netBalance === 0 ? (
+            {forwardBalanceData.net === 0 ? (
               <div className="mb-4 font-medium text-center p-3 rounded-xl" style={{color:'#E11D48',background:'#FFF1F2',border:'1px solid #FECDD3'}}>Cannot forward a zero net balance.</div>
             ) : (
               <div className="space-y-4">

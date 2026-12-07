@@ -317,6 +317,7 @@ const DebitEntryPage: React.FC = () => {
             <label htmlFor="manualDate" className="block text-sm font-medium" style={{ color: '#6366F1' }}>Date and Time</label>
             <input
               type="datetime-local"
+              step="1"
               name="manualDate"
               id="manualDate"
               value={manualDate}

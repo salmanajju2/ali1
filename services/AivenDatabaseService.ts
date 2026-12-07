@@ -17,15 +17,20 @@ export class AivenDatabaseService {
   private async fetchWithTimeout(url: string, options: RequestInit = {}): Promise<Response> {
     // Render and Aiven can briefly be unavailable while a free instance wakes.
     // Retrying prevents that transient state from being treated as data loss.
-    const maximumAttempts = 3;
+    const method = (options.method || 'GET').toUpperCase();
+    const isIdempotentMethod = method === 'GET' || method === 'HEAD' || method === 'PUT' || method === 'DELETE';
+    const maximumAttempts = isIdempotentMethod ? 3 : 2;
+    let forceTokenRefresh = false;
     let lastError: unknown;
 
     for (let attempt = 1; attempt <= maximumAttempts; attempt += 1) {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), this.FETCH_TIMEOUT_MS);
+      let retryDelayMs = 1500 * attempt;
       try {
         const headers = new Headers(options.headers);
-        const token = await refreshSessionToken();
+        const token = await refreshSessionToken(forceTokenRefresh);
+        forceTokenRefresh = false;
         if (token) headers.set('Authorization', `Bearer ${token}`);
         const response = await fetch(url, {
           ...options,
@@ -33,6 +38,11 @@ export class AivenDatabaseService {
           credentials: 'omit',
           signal: controller.signal,
         });
+
+        if (response.status === 401 && attempt < maximumAttempts) {
+          forceTokenRefresh = true;
+          continue;
+        }
 
         const isTransientServerError =
           response.status === 408 ||
@@ -42,14 +52,23 @@ export class AivenDatabaseService {
         if (!isTransientServerError || attempt === maximumAttempts) {
           return response;
         }
+        if (response.status === 429) {
+          const retryAfterSec = Number.parseInt(response.headers.get('Retry-After') || '', 10);
+          if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+            retryDelayMs = Math.min(Math.max(retryAfterSec * 1000, 1500), 15000);
+          } else {
+            retryDelayMs = 2500 * attempt;
+          }
+        }
       } catch (error) {
         lastError = error;
-        if (attempt === maximumAttempts) throw error;
+        // Never blindly retry a timed-out POST unless caller knows it is idempotent via clientId.
+        if (attempt === maximumAttempts || method === 'POST') throw error;
       } finally {
         clearTimeout(timeoutId);
       }
 
-      await new Promise(resolve => setTimeout(resolve, 1500 * attempt));
+      await new Promise(resolve => setTimeout(resolve, retryDelayMs));
     }
 
     throw lastError instanceof Error ? lastError : new Error('Unable to reach the backend API.');
@@ -142,16 +161,11 @@ export class AivenDatabaseService {
   }
 
   async getTransactionsModifiedSince(sinceIsoString: string): Promise<any[]> {
-    try {
-      const query = sinceIsoString ? `?since=${encodeURIComponent(sinceIsoString)}` : '';
-      const response = await this.fetchWithTimeout(`${this.baseUrl}/api/transactions/modified-since${query}`);
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-      const data = await response.json();
-      return Array.isArray(data) ? data : [];
-    } catch (error) {
-      console.warn('Failed to fetch modified transactions:', error);
-      return [];
-    }
+    const query = sinceIsoString ? `?since=${encodeURIComponent(sinceIsoString)}` : '';
+    const response = await this.fetchWithTimeout(`${this.baseUrl}/api/transactions/modified-since${query}`);
+    if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+    const data = await response.json();
+    return Array.isArray(data) ? data : [];
   }
 
   async getTransactionChanges(afterCursor: string | number = 0, limit = 500): Promise<{

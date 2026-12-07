@@ -10,7 +10,7 @@ import { Capacitor } from '@capacitor/core';
 
 const ReportPage: React.FC = () => {
     const { companyName } = useParams<{ companyName: string }>();
-    const { transactions } = useAppContext();
+    const { transactions, user } = useAppContext();
     const [generationDate] = useState(new Date());
 
     // Email Modal States
@@ -215,31 +215,37 @@ const ReportPage: React.FC = () => {
             if (Capacitor.isNativePlatform()) {
                 const { Filesystem, Directory } = await import('@capacitor/filesystem');
                 const { Share } = await import('@capacitor/share');
-                
-                const reader = new FileReader();
-                reader.readAsDataURL(pdfBlob);
-                reader.onloadend = async () => {
-                    const base64data = (reader.result as string).split(',')[1];
-                    const fileName = `${decodedCompanyName}_Report_${Date.now()}.pdf`;
-                    
-                    try {
-                        const savedFile = await Filesystem.writeFile({
-                            path: fileName,
-                            data: base64data,
-                            directory: Directory.Cache
-                        });
-                        
-                        await Share.share({
-                            title: `${decodedCompanyName} Report`,
-                            text: `Financial Report for ${decodedCompanyName}`,
-                            files: [savedFile.uri],
-                            dialogTitle: 'Share Financial Report',
-                        });
-                    } catch (err) {
-                        console.error('Mobile sharing failed:', err);
-                        handleDownloadPDF();
-                    }
-                };
+
+                const base64data = await new Promise<string>((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onloadend = () => {
+                        const res = typeof reader.result === 'string' ? reader.result : '';
+                        const b64 = res.split(',')[1];
+                        if (b64) resolve(b64);
+                        else reject(new Error('Failed to encode PDF for sharing'));
+                    };
+                    reader.onerror = () => reject(reader.error || new Error('FileReader error'));
+                    reader.readAsDataURL(pdfBlob);
+                });
+
+                const fileName = `${decodedCompanyName}_Report_${Date.now()}.pdf`;
+                try {
+                    const savedFile = await Filesystem.writeFile({
+                        path: fileName,
+                        data: base64data,
+                        directory: Directory.Cache
+                    });
+
+                    await Share.share({
+                        title: `${decodedCompanyName} Report`,
+                        text: `Financial Report for ${decodedCompanyName}`,
+                        files: [savedFile.uri],
+                        dialogTitle: 'Share Financial Report',
+                    });
+                } catch (err) {
+                    console.error('Mobile sharing failed:', err);
+                    handleDownloadPDF();
+                }
             } else {
                 // On Web: Fallback to download
                 handleDownloadPDF();
@@ -263,12 +269,23 @@ const ReportPage: React.FC = () => {
     }, [decodedCompanyName]);
 
     const companyTransactions = useMemo(() => {
+        const isAdmin = user?.isAdmin || user?.email?.toLowerCase() === 'alienterprese@gmail.com';
+        const userEmail = user?.email?.toLowerCase();
+        const userName = user?.displayName?.toLowerCase();
+
         let filtered = transactions.filter(tx => {
             const comp = tx.company || 'NA';
-            if (decodedCompanyName === 'MEESHO' || decodedCompanyName === 'XPREES BEES') {
-                return comp === 'MEESHO' || comp === 'XPREES BEES';
-            }
-            return comp === decodedCompanyName;
+            const isCompanyMatch = (decodedCompanyName === 'MEESHO' || decodedCompanyName === 'XPREES BEES')
+                ? (comp === 'MEESHO' || comp === 'XPREES BEES')
+                : (comp === decodedCompanyName);
+            if (!isCompanyMatch) return false;
+
+            if (isAdmin) return true;
+            const txRecorder = (tx.recordedBy || '').toLowerCase();
+            return txRecorder.includes(userEmail || '___') ||
+                txRecorder.includes(userName || '___') ||
+                (userEmail && userEmail.includes(txRecorder)) ||
+                (userName && userName.includes(txRecorder));
         });
 
         if (locationFilter && locationFilter !== 'all') {
@@ -292,10 +309,12 @@ const ReportPage: React.FC = () => {
                 filtered = filtered.filter(tx => new Date(tx.date).getFullYear().toString() === filterYear);
             }
             if (filterMonth !== 'all') {
-                filtered = filtered.filter(tx => (new Date(tx.date).getMonth() + 1).toString() === filterMonth);
+                const targetMonth = parseInt(filterMonth, 10);
+                filtered = filtered.filter(tx => (new Date(tx.date).getMonth() + 1) === targetMonth);
             }
             if (filterDay !== 'all') {
-                filtered = filtered.filter(tx => new Date(tx.date).getDate().toString() === filterDay);
+                const targetDay = parseInt(filterDay, 10);
+                filtered = filtered.filter(tx => new Date(tx.date).getDate() === targetDay);
             }
         }
 
@@ -313,7 +332,7 @@ const ReportPage: React.FC = () => {
         }
 
         return filtered.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-    }, [transactions, decodedCompanyName, locationFilter, filterType, filterSubCompany, showAllDates, filterYear, filterMonth, filterDay, searchTerm]);
+    }, [transactions, decodedCompanyName, locationFilter, filterType, filterSubCompany, showAllDates, filterYear, filterMonth, filterDay, searchTerm, user]);
 
     const reportData = useMemo(() => {
         if (!companyTransactions.length) return null;

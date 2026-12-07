@@ -58,7 +58,7 @@ class AivenSyncService {
         [...newServerTransactions, ...updatedServerTransactions].map(transaction => localDB.saveTransaction(transaction)),
       );
     } catch (error) {
-      console.error('Aiven PostgreSQL synchronization failed:', error);
+      console.error('PostgreSQL synchronization failed:', error);
     } finally {
       this.isSyncing = false;
     }

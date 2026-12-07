@@ -77,46 +77,58 @@ function createFirebaseAuthService({
 
   async function verifyFirebaseTokenPublic(token) {
     const parsed = parseJwt(token);
-    if (!parsed || !parsed.payload) {
+    if (!parsed || !parsed.payload || !parsed.header) {
       throw createAuthError('Invalid Firebase token format.', 'auth/argument-error');
     }
 
     const { header, payload, signature, rawHeaderAndPayload } = parsed;
     const nowSec = Math.floor(Date.now() / 1000);
 
+    if (header.alg !== 'RS256' || !header.kid || !signature) {
+      throw createAuthError('Invalid Firebase token algorithm or key identifier.', 'auth/argument-error');
+    }
+
     if (payload.exp && payload.exp < nowSec) {
       throw createAuthError('Firebase session expired. Please sign in again.', 'auth/id-token-expired');
     }
 
     const expectedIssuer = `https://securetoken.google.com/${firebaseProjectId}`;
-    if (payload.iss !== expectedIssuer || (payload.aud !== firebaseProjectId && payload.aud !== 'ali-enterprises-21c89')) {
-      console.warn(`Token project verification note: iss=${payload.iss}, aud=${payload.aud}`);
+    const allowedAudiences = new Set([firebaseProjectId, 'ali-enterprises-21c89'].filter(Boolean));
+    if (payload.iss !== expectedIssuer || !allowedAudiences.has(payload.aud)) {
+      throw createAuthError('Invalid Firebase token issuer or audience.', 'auth/argument-error');
     }
 
     let cert = null;
+    let certs = {};
     try {
-      let certs = await getGooglePublicCerts(false);
-      cert = header.kid && certs[header.kid];
-      if (header.kid && !cert) {
+      certs = await getGooglePublicCerts(false);
+      cert = certs[header.kid] || null;
+      if (!cert) {
         certs = await getGooglePublicCerts(true);
-        cert = certs[header.kid];
+        cert = certs[header.kid] || null;
       }
     } catch (certErr) {
       console.warn('Public cert lookup warning:', certErr.message);
     }
 
-    if (cert) {
-      let isValid = false;
-      try {
-        const verifier = createVerify('RSA-SHA256');
-        verifier.update(rawHeaderAndPayload);
-        isValid = verifier.verify(cert, Buffer.from(signature, 'base64url'));
-      } catch (verifyErr) {
-        throw createAuthError(`Invalid Firebase token signature: ${verifyErr.message}`, 'auth/argument-error');
+    if (!cert) {
+      const hasAnyCerts = certs && Object.keys(certs).length > 0;
+      if (hasAnyCerts) {
+        throw createAuthError('Unknown Firebase signing key.', 'auth/argument-error');
       }
-      if (!isValid) {
-        throw createAuthError('Invalid Firebase token signature.', 'auth/argument-error');
-      }
+      throw createAuthError('Authentication signing certificates unavailable.', 'auth/service-unavailable');
+    }
+
+    let isValid = false;
+    try {
+      const verifier = createVerify('RSA-SHA256');
+      verifier.update(rawHeaderAndPayload);
+      isValid = verifier.verify(cert, Buffer.from(signature, 'base64url'));
+    } catch (verifyErr) {
+      throw createAuthError(`Invalid Firebase token signature: ${verifyErr.message}`, 'auth/argument-error');
+    }
+    if (!isValid) {
+      throw createAuthError('Invalid Firebase token signature.', 'auth/argument-error');
     }
 
     if (!payload.sub && !payload.user_id) {
@@ -273,7 +285,9 @@ function createFirebaseAuthService({
         decodedToken = await authAdmin.verifyIdToken(token);
       }
     } catch (adminErr) {
-      if (adminErr?.code === 'auth/id-token-expired') throw adminErr;
+      if (TRANSIENT_OR_CLIENT_401_CODES.has(String(adminErr?.code || ''))) {
+        throw adminErr;
+      }
       console.warn('Firebase Admin verification failed, falling back to public verification:', adminErr.message);
     }
 
