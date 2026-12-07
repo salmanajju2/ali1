@@ -140,3 +140,84 @@ test('normalizeRedisUrl strips accidental quotes and prefix, and sanitizeErrorMe
   const sanitized = sanitizeErrorMessage(new Error('connect ENOENT //default:secret123@host.upstash.io:6379'));
   assert.ok(!sanitized.includes('secret123'));
 });
+
+test('L1 memory cache avoids repeated Redis commands and memoryOnly skips Redis network writes', async () => {
+  const backing = new Map();
+  let getCalls = 0;
+  let setCalls = 0;
+  let incrCalls = 0;
+
+  class CountingRedisClient {
+    constructor() {
+      this.status = 'ready';
+    }
+    on(event, fn) {
+      if (event === 'ready') fn();
+    }
+    async get(key) {
+      getCalls += 1;
+      return backing.has(key) ? backing.get(key) : null;
+    }
+    async set(key, value, modeOrFlag) {
+      setCalls += 1;
+      if (modeOrFlag === 'NX' && backing.has(key)) return null;
+      backing.set(key, value);
+      return 'OK';
+    }
+    async del(key) {
+      backing.delete(key);
+      return 1;
+    }
+    async incr(key) {
+      incrCalls += 1;
+      const next = (Number.parseInt(backing.get(key) || '1', 10) || 1) + 1;
+      backing.set(key, String(next));
+      return next;
+    }
+    async quit() {
+      this.status = 'end';
+    }
+  }
+
+  const store = createCacheStore({
+    redisUrl: 'rediss://default:secret@example.upstash.io:6379',
+    RedisClient: CountingRedisClient,
+    epochCacheMs: 5000,
+  });
+
+  try {
+    // Small key writes once to L1 + L2, then repeated reads hit L1 RAM with 0 extra Redis gets
+    await store.set('ali:settings:snapshot', { companies: ['ASHIRVAD'] }, 300);
+    assert.equal(setCalls, 1);
+    for (let i = 0; i < 10; i += 1) {
+      assert.deepEqual(await store.get('ali:settings:snapshot'), { companies: ['ASHIRVAD'] });
+    }
+    assert.equal(getCalls, 0);
+
+    // memoryOnly skips Redis completely (0 sets, 0 gets)
+    const setBefore = setCalls;
+    const getBefore = getCalls;
+    const largePayload = await store.getOrSet('ali:tx:recent:e1:l500', 60, async () => [{ id: '1' }], {
+      memoryOnly: true,
+    });
+    assert.deepEqual(largePayload, [{ id: '1' }]);
+    assert.deepEqual(await store.get('ali:tx:recent:e1:l500', { memoryOnly: true }), [{ id: '1' }]);
+    assert.equal(setCalls, setBefore);
+    assert.equal(getCalls, getBefore);
+
+    // Burst getTxEpoch hits Redis at most once within epochCacheMs, and bumpTxEpoch updates L1 immediately
+    const e1 = await store.getTxEpoch();
+    const getsAfterFirstEpoch = getCalls;
+    assert.equal(await store.getTxEpoch(), e1);
+    assert.equal(await store.getTxEpoch(), e1);
+    assert.equal(getCalls, getsAfterFirstEpoch);
+
+    const e2 = await store.bumpTxEpoch();
+    assert.equal(incrCalls, 1);
+    assert.equal(e2, e1 + 1);
+    assert.equal(await store.getTxEpoch(), e2);
+    assert.equal(getCalls, getsAfterFirstEpoch);
+  } finally {
+    await store.close();
+  }
+});

@@ -10,7 +10,7 @@ class RealtimeSyncService {
   private pollCallback: (() => Promise<void>) | null = null;
   private onStatusChange: ((connected: boolean) => void) | null = null;
   private disconnectedPollTimer: number | null = null;
-  private readonly DISCONNECTED_POLL_MS = 5000;
+  private readonly DISCONNECTED_POLL_MS = 20000;
   private lastWakeUpAt = 0;
   private readonly WAKE_UP_COOLDOWN_MS = 30000;
 
@@ -186,6 +186,9 @@ class RealtimeSyncService {
         this.stopDisconnectedPolling();
         return;
       }
+      if (!getSessionToken()) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
       void this.pollCallback?.();
     }, this.DISCONNECTED_POLL_MS);
   }

@@ -1473,22 +1473,34 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       }
     });
 
-    // Active-screen recovery: use a lighter five-second cadence while Socket.IO is
-    // healthy, and a two-second fallback only while disconnected. Each pass now
-    // requests just the newest 500 rows instead of the entire Aiven table.
+    // Active-screen recovery: use a calm 45s safety reconciliation cadence while Socket.IO
+    // is healthy (realtime pushes arrive immediately via socket) and 15s while disconnected,
+    // pausing when the tab is hidden and catching up on visibility return.
     let fallbackPollTimer: number | undefined;
     const scheduleFallbackPoll = () => {
       const socketHealthy = realtimeSync.isSocketConnected();
-      const delay = socketHealthy ? 5000 : 2000;
+      const delay = socketHealthy ? 45000 : 15000;
       fallbackPollTimer = window.setTimeout(() => {
         const appIsVisible = typeof document === 'undefined' || !document.hidden;
-        if (appIsVisible || pendingDeleteIdsRef.current.size > 0 || !socketHealthy) {
+        const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+        if (isOnline && (appIsVisible || pendingDeleteIdsRef.current.size > 0)) {
           void refreshAllFromAiven(true);
         }
         scheduleFallbackPoll();
       }, delay);
     };
     scheduleFallbackPoll();
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        if (Date.now() - lastFetchTimeRef.current >= 5000) {
+          void refreshAllFromAiven(true);
+        }
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     const handleOnline = () => {
       console.log('📶 Device back online. Triggering sync...');
@@ -1499,6 +1511,9 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     return () => {
       if (fallbackPollTimer !== undefined) window.clearTimeout(fallbackPollTimer);
       if (realtimeRefreshTimer !== undefined) window.clearTimeout(realtimeRefreshTimer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
       window.removeEventListener('online', handleOnline);
       realtimeSync.setSettingsCallback(null);
     };

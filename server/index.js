@@ -699,7 +699,7 @@ app.get('/api/transactions/recent', async (req, res) => {
         LIMIT $1
       `, limit);
       return mergeRowsByIdDesc(shardResults, limit);
-    });
+    }, { memoryOnly: true });
     res.json(rows);
   });
 });
@@ -733,7 +733,7 @@ app.get('/api/transactions/history', async (req, res) => {
         hasMore,
         nextBeforeId: rows.length > 0 ? rows[rows.length - 1].id : null,
       };
-    });
+    }, { memoryOnly: true });
     res.json(payload);
   });
 });
@@ -819,7 +819,7 @@ app.get('/api/transactions/changes', async (req, res) => {
       }));
       const lastCursor = changes.length > 0 ? changes[changes.length - 1].cursor : String(after);
       return { changes, nextCursor: lastCursor, hasMore: changes.length === limit };
-    });
+    }, { memoryOnly: true });
     res.json(payload);
   });
 });

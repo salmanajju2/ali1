@@ -39,11 +39,13 @@ function buildRedisOptions(redisUrl) {
 function createCacheStore(options = {}) {
   const redisUrl = normalizeRedisUrl(options.redisUrl);
   const maxMemoryEntries = Math.max(50, Number(options.maxMemoryEntries) || DEFAULT_MAX_MEMORY_ENTRIES);
+  const epochCacheMs = Math.max(0, Number(options.epochCacheMs ?? 5000) || 0);
 
   // Local L1/fallback store: key -> { valueJson, expiresAt }
   const memoryMap = new Map();
   const inFlight = new Map();
   let localTxEpoch = 1;
+  let lastEpochFetchedAt = 0;
   let redis = null;
   let redisConnected = false;
   let lastRedisError = null;
@@ -102,19 +104,8 @@ function createCacheStore(options = {}) {
     return entry.valueJson;
   }
 
-  async function get(key) {
-    if (isRedisReady()) {
-      try {
-        const raw = await redis.get(key);
-        if (raw !== null && raw !== undefined) {
-          return JSON.parse(raw);
-        }
-        return null;
-      } catch (err) {
-        lastRedisError = sanitizeErrorMessage(err);
-      }
-    }
-
+  async function get(key, options = {}) {
+    // Check L1 Node RAM first so repeated reads cost 0 Redis commands & 0 network bandwidth.
     const localRaw = getMemory(key);
     if (localRaw !== null) {
       try {
@@ -123,15 +114,31 @@ function createCacheStore(options = {}) {
         memoryMap.delete(key);
       }
     }
+
+    if (!options.memoryOnly && isRedisReady()) {
+      try {
+        const raw = await redis.get(key);
+        if (raw !== null && raw !== undefined) {
+          const parsed = JSON.parse(raw);
+          const l1Ttl = Math.max(1, Math.min(Number(options.l1TtlSeconds) || 30, 60));
+          setMemory(key, raw, l1Ttl);
+          return parsed;
+        }
+        return null;
+      } catch (err) {
+        lastRedisError = sanitizeErrorMessage(err);
+      }
+    }
+
     return null;
   }
 
-  async function set(key, value, ttlSeconds = 60) {
+  async function set(key, value, ttlSeconds = 60, options = {}) {
     const jsonString = JSON.stringify(value);
     const safeTtl = Math.max(1, Math.floor(Number(ttlSeconds) || 60));
     setMemory(key, jsonString, safeTtl);
 
-    if (isRedisReady()) {
+    if (!options.memoryOnly && isRedisReady()) {
       try {
         await redis.set(key, jsonString, 'EX', safeTtl);
       } catch (err) {
@@ -140,9 +147,9 @@ function createCacheStore(options = {}) {
     }
   }
 
-  async function del(key) {
+  async function del(key, options = {}) {
     memoryMap.delete(key);
-    if (isRedisReady()) {
+    if (!options.memoryOnly && isRedisReady()) {
       try {
         await redis.del(key);
       } catch (err) {
@@ -152,6 +159,10 @@ function createCacheStore(options = {}) {
   }
 
   async function getTxEpoch() {
+    if (lastEpochFetchedAt > 0 && Date.now() - lastEpochFetchedAt < epochCacheMs) {
+      return localTxEpoch;
+    }
+
     if (isRedisReady()) {
       try {
         const raw = await redis.get(TX_EPOCH_KEY);
@@ -159,10 +170,12 @@ function createCacheStore(options = {}) {
           const parsed = Number.parseInt(raw, 10);
           if (Number.isFinite(parsed) && parsed > 0) {
             localTxEpoch = parsed;
+            lastEpochFetchedAt = Date.now();
             return parsed;
           }
         }
         await redis.set(TX_EPOCH_KEY, String(localTxEpoch), 'NX');
+        lastEpochFetchedAt = Date.now();
         return localTxEpoch;
       } catch (err) {
         lastRedisError = sanitizeErrorMessage(err);
@@ -173,12 +186,14 @@ function createCacheStore(options = {}) {
 
   async function bumpTxEpoch() {
     localTxEpoch += 1;
+    lastEpochFetchedAt = Date.now();
     if (isRedisReady()) {
       try {
         const next = await redis.incr(TX_EPOCH_KEY);
-        if (Number.isFinite(next) && next > 0) {
+        if (Number.isFinite(next) && next > localTxEpoch) {
           localTxEpoch = next;
         }
+        lastEpochFetchedAt = Date.now();
       } catch (err) {
         lastRedisError = sanitizeErrorMessage(err);
       }
@@ -186,8 +201,8 @@ function createCacheStore(options = {}) {
     return localTxEpoch;
   }
 
-  async function getOrSet(key, ttlSeconds, loaderFn) {
-    const cached = await get(key);
+  async function getOrSet(key, ttlSeconds, loaderFn, options = {}) {
+    const cached = await get(key, options);
     if (cached !== null) {
       return cached;
     }
@@ -200,7 +215,7 @@ function createCacheStore(options = {}) {
       try {
         const freshValue = await loaderFn();
         if (freshValue !== undefined && freshValue !== null) {
-          await set(key, freshValue, ttlSeconds);
+          await set(key, freshValue, ttlSeconds, options);
         }
         return freshValue;
       } finally {
