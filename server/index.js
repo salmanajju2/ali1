@@ -298,7 +298,10 @@ function normalizeBankName(value) {
   if (value === undefined || value === null) return null;
   const trimmed = String(value).trim();
   if (!trimmed) return null;
-  if (trimmed === '7902099709') return 'LAXMAN';
+  const upper = trimmed.toUpperCase();
+  if (upper === '7902099709') return 'LAXMAN';
+  if (upper === 'PHONEPE QR') return 'REALPAY';
+  if (upper === 'SPICEMONEY QR') return 'SPICE';
   return trimmed;
 }
 
@@ -452,14 +455,18 @@ app.delete('/api/settings/locations/:name', async (req, res) => {
 });
 
 const BUILTIN_BANK_NAMES = new Set([
-  'ALI ENTERPRISES PNB', 'A K', 'S A', 'M A', 'ALI ENTERPRISES',
-  'LAXMAN', 'SACHIN', 'GPAY QR', 'SPICEMONEY QR', 'FINO',
-  'AXIS', 'BOB', 'PNB', 'PHONEPE QR',
+  'A K', 'S A', 'M A', 'ALI ENTERPRISES',
+  'LAXMAN', 'SACHIN', 'SPICE', 'FINO',
+  'AXIS', 'BOB', 'REALPAY',
 ]);
 
 app.post('/api/settings/banks', async (req, res) => {
   const rawName = String(req.body?.name || '').trim().toUpperCase();
-  const name = rawName === '7902099709' ? 'LAXMAN' : rawName;
+  const name =
+    rawName === '7902099709' ? 'LAXMAN' :
+    rawName === 'PHONEPE QR' ? 'REALPAY' :
+    rawName === 'SPICEMONEY QR' ? 'SPICE' :
+    rawName;
   const logo = String(req.body?.logo || '').trim() || 'https://cdn-icons-png.flaticon.com/512/2830/2830284.png';
   if (!name) return res.status(400).json({ error: 'Bank name is required.' });
   await withDatabase(res, async () => {

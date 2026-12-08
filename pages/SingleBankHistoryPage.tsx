@@ -14,7 +14,7 @@ const SingleBankHistoryPage: React.FC = () => {
   const { bankName } = useParams<{ bankName: string }>();
   const { user, transactions, settleBankBalance, deleteTransactionsByIds, locations, bankBalances, companyNames } = useAppContext();
 
-  const INTERNAL_POOL_BANKS = ['A K', 'S A', 'M A', 'ALI ENTERPRISES PNB', 'LAXMAN', 'ALI ENTERPRISES', 'FINO', 'SACHIN'];
+  const INTERNAL_POOL_BANKS = ['A K', 'S A', 'M A', 'LAXMAN', 'ALI ENTERPRISES', 'FINO', 'SACHIN'];
   const isInternalPool = bankName && INTERNAL_POOL_BANKS.includes(bankName);
   const navigate = useNavigate();
   const [isSettling, setIsSettling] = React.useState(false);
@@ -29,9 +29,11 @@ const SingleBankHistoryPage: React.FC = () => {
   const defaultLocation = locations[0] || 'NA';
 
   const banksForThisAccount = useMemo(() => {
-    if (bankName === 'ALI ENTERPRISES') return ['ALI ENTERPRISES', 'BOB', 'AXIS', 'PNB'];
+    if (bankName === 'ALI ENTERPRISES') return ['ALI ENTERPRISES', 'BOB', 'AXIS'];
     if (bankName === 'FINO') return ['FINO', 'BOB FINO', 'PNB FINO', 'SBI FINO', 'SB FINO'];
     if (bankName === 'LAXMAN') return ['LAXMAN', '7902099709'];
+    if (bankName === 'REALPAY') return ['REALPAY', 'PHONEPE QR'];
+    if (bankName === 'SPICE') return ['SPICE', 'SPICEMONEY QR'];
     return bankName ? [bankName] : [];
   }, [bankName]);
 
@@ -47,13 +49,12 @@ const SingleBankHistoryPage: React.FC = () => {
     if (!isBankMatch) return false;
 
     if (bankName === 'ALI ENTERPRISES') {
+      if (tx.bank === 'ALI ENTERPRISES') return true;
       // Hide the child-bank leg of internal transfers from the master statement to prevent duplicate +/- entries
-      if (tx.company === 'INTERNAL TRANSFER' && tx.bank !== 'ALI ENTERPRISES') {
-        return false;
-      }
-      // Only show names that contain "APB" or "ABP" (case insensitive) OR are Internal Transfers
+      if (tx.company === 'INTERNAL TRANSFER') return false;
+      // Only show child-bank names that contain "APB" or "ABP" (case insensitive)
       const personName = (tx.person || '').toUpperCase();
-      if (!(personName.includes('APB') || personName.includes('ABP') || tx.company === 'INTERNAL TRANSFER')) {
+      if (!(personName.includes('APB') || personName.includes('ABP'))) {
         return false;
       }
     }

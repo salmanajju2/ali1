@@ -78,7 +78,10 @@ const normalizeBankName = (bank?: string | null): string | undefined => {
   if (!bank) return undefined;
   const trimmed = String(bank).trim();
   if (!trimmed) return undefined;
-  if (trimmed === '7902099709') return 'LAXMAN';
+  const upper = trimmed.toUpperCase();
+  if (upper === '7902099709') return 'LAXMAN';
+  if (upper === 'PHONEPE QR') return 'REALPAY';
+  if (upper === 'SPICEMONEY QR') return 'SPICE';
   return trimmed;
 };
 
@@ -99,7 +102,12 @@ const sanitizeCustomBanks = (list: { name: string; logo: string }[]): { name: st
   for (const item of list) {
     if (!item || typeof item.name !== 'string') continue;
     const upper = item.name.trim().toUpperCase();
-    const mapped = upper === '7902099709' ? 'LAXMAN' : upper;
+    if (upper === 'GPAY QR' || upper === 'PNB' || upper === 'ALI ENTERPRISES PNB') continue;
+    const mapped =
+      upper === '7902099709' ? 'LAXMAN' :
+      upper === 'PHONEPE QR' ? 'REALPAY' :
+      upper === 'SPICEMONEY QR' ? 'SPICE' :
+      upper;
     if (!mapped || seen.has(mapped)) continue;
     seen.add(mapped);
     result.push({
@@ -691,7 +699,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
   }, [currentUser, applyServerSettings]);
 
   const allBankNames = useMemo(() => {
-    const priority = ["PHONEPE QR", "GPAY QR", "SPICEMONEY QR", "LAXMAN", "SACHIN"];
+    const priority = ["REALPAY", "SPICE", "LAXMAN", "SACHIN"];
     const names = [...BANK_NAMES, ...customBanks.map(b => b.name)];
     const uniqueNames = Array.from(new Set(names));
     
@@ -712,6 +720,8 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     return {
       ...BANK_LOGOS,
       "7902099709": BANK_LOGOS["LAXMAN"] || "https://upload.wikimedia.org/wikipedia/commons/3/3a/Airtel_logo-01.png",
+      "PHONEPE QR": BANK_LOGOS["REALPAY"],
+      "SPICEMONEY QR": BANK_LOGOS["SPICE"],
       ...Object.fromEntries(customBanks.map(b => [b.name, b.logo]))
     };
   }, [customBanks]);

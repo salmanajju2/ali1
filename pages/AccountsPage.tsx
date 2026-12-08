@@ -278,12 +278,13 @@ const AccountsPage: React.FC = () => {
   /* ── balance calculator ── */
   const getBankBalance = (bank: string): number => {
     if (bank === 'ALI ENTERPRISES') {
-      const banksToShow = ['ALI ENTERPRISES', 'BOB', 'AXIS', 'PNB'];
+      const banksToShow = ['ALI ENTERPRISES', 'BOB', 'AXIS'];
       const masterTxs = transactions.filter(tx => {
         if (!(tx.bank && banksToShow.includes(tx.bank))) return false;
-        if (tx.company === 'INTERNAL TRANSFER' && tx.bank !== 'ALI ENTERPRISES') return false;
+        if (tx.bank === 'ALI ENTERPRISES') return true;
+        if (tx.company === 'INTERNAL TRANSFER') return false;
         const p = (tx.person || '').toUpperCase();
-        return p.includes('APB') || p.includes('ABP') || tx.company === 'INTERNAL TRANSFER';
+        return p.includes('APB') || p.includes('ABP');
       });
       return masterTxs.reduce((s, tx) => {
         const isDeposit = !tx.company || tx.company === 'NA';
@@ -302,7 +303,7 @@ const AccountsPage: React.FC = () => {
 
   const visibleBanks = useMemo(() => {
     const banks = allBankNames.filter(
-      b => !['OTHER', 'BOB', 'AXIS', 'PNB', 'BOB FINO', 'PNB FINO', 'SBI FINO', 'SB FINO'].includes(b),
+      b => !['OTHER', 'BOB', 'AXIS', 'PNB', 'ALI ENTERPRISES PNB', 'GPAY QR', 'PHONEPE QR', 'SPICEMONEY QR', 'BOB FINO', 'PNB FINO', 'SBI FINO', 'SB FINO'].includes(b),
     );
 
     const lastTxMap: Record<string, number> = {};
@@ -496,10 +497,10 @@ const AccountsPage: React.FC = () => {
       <div className="space-y-3">
         {visibleBanks.map(bank => {
           const balance = getBankBalance(bank);
-          const isSpicemoney = bank === 'SPICEMONEY QR';
+          const isSpicemoney = bank === 'SPICE';
           const isSettlable = bank !== 'ALI ENTERPRISES' && bank !== 'FINO' && !isSpicemoney;
-          const hasComm = ['SPICEMONEY QR', 'FINO', 'ALI ENTERPRISES', 'LAXMAN', 'SACHIN'].includes(bank);
-          const hasFino = ['A K', 'S A', 'M A', 'PHONEPE QR', 'GPAY QR'].includes(bank);
+          const hasComm = ['SPICE', 'FINO', 'ALI ENTERPRISES', 'LAXMAN', 'SACHIN'].includes(bank);
+          const hasFino = ['A K', 'S A', 'M A', 'REALPAY'].includes(bank);
           const isPositive = balance >= 0;
           const isMaster = bank === 'ALI ENTERPRISES';
 
