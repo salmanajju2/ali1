@@ -170,7 +170,7 @@ const TransactionItem: React.FC<{ // @ts-ignore
 const CompanyHistoryPage: React.FC = () => {
   const { companyName } = useParams<{ companyName: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { transactions, deleteTransactionsByIds, addForwardEntry, user } = useAppContext();
+  const { transactions, deleteTransactionsByIds, addForwardEntry, user, serverOverview } = useAppContext();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -355,6 +355,51 @@ const CompanyHistoryPage: React.FC = () => {
 
 
   const filteredSummary = useMemo(() => {
+    const canUseServerSummary =
+      showAllDates &&
+      filterYear === 'all' &&
+      filterMonth === 'all' &&
+      filterDay === 'all' &&
+      filterType === 'all' &&
+      filterSubCompany === 'all' &&
+      !searchTerm.trim() &&
+      decodedCompanyName !== 'NA' &&
+      Boolean(serverOverview?.companySummaries);
+
+    if (canUseServerSummary && serverOverview?.companySummaries) {
+      const upperName = decodedCompanyName.trim().toUpperCase();
+      const normalizedTarget = upperName === 'XPREES BEES' ? 'MEESHO' : upperName;
+      const upperLoc = locationFilter ? locationFilter.trim().toUpperCase() : null;
+
+      const summary = { totalCredit: 0, totalDebit: 0, cashCredit: 0, cashDebit: 0, upiCredit: 0, upiDebit: 0 };
+      serverOverview.companySummaries.forEach(row => {
+        if (row.companyName !== normalizedTarget) return;
+        if (upperLoc && row.location !== upperLoc) return;
+        summary.totalCredit += Number(row.totalCredit) || 0;
+        summary.totalDebit += Number(row.totalDebit) || 0;
+        summary.cashCredit += Number(row.cashIn) || 0;
+        summary.cashDebit += Number(row.cashOut) || 0;
+        summary.upiCredit += Number(row.upiIn) || 0;
+        summary.upiDebit += Number(row.upiOut) || 0;
+      });
+
+      filteredTransactions.forEach(tx => {
+        const idStr = String(tx.id);
+        if (tx.isSynced || (!idStr.startsWith('temp_') && !idStr.startsWith('recovered_'))) return;
+        if (tx.type === 'credit') {
+          summary.totalCredit += tx.amount;
+          if (tx.paymentMethod === 'cash') summary.cashCredit += tx.amount;
+          else if (tx.paymentMethod === 'upi') summary.upiCredit += tx.amount;
+        } else {
+          summary.totalDebit += tx.amount;
+          if (tx.paymentMethod === 'cash') summary.cashDebit += tx.amount;
+          else if (tx.paymentMethod === 'upi') summary.upiDebit += tx.amount;
+        }
+      });
+
+      return summary;
+    }
+
     return filteredTransactions.reduce((acc, tx) => {
       if (tx.type === 'credit') {
         acc.totalCredit += tx.amount;
@@ -367,7 +412,7 @@ const CompanyHistoryPage: React.FC = () => {
       }
       return acc;
     }, { totalCredit: 0, totalDebit: 0, cashCredit: 0, cashDebit: 0, upiCredit: 0, upiDebit: 0 });
-  }, [filteredTransactions]);
+  }, [filteredTransactions, showAllDates, filterYear, filterMonth, filterDay, filterType, filterSubCompany, searchTerm, decodedCompanyName, locationFilter, serverOverview]);
 
   const filteredNetBalance = filteredSummary.totalCredit - filteredSummary.totalDebit;
 

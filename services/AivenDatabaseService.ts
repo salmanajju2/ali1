@@ -1,6 +1,7 @@
 // PostgreSQL Database service via Backend API
 import { API_ORIGIN } from './apiConfig';
 import { refreshSessionToken } from '../context/AuthContext';
+import type { OverviewSummary } from '../types';
 
 export class AivenDatabaseService {
   private static instance: AivenDatabaseService;
@@ -258,6 +259,17 @@ export class AivenDatabaseService {
       };
     } catch (error) {
       console.error('Error fetching user cash note inventory from PostgreSQL:', error);
+      throw error;
+    }
+  }
+
+  async getOverviewSummary(): Promise<OverviewSummary> {
+    try {
+      const response = await this.fetchWithTimeout(`${this.baseUrl}/api/summaries/overview`);
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      return (await response.json()) as OverviewSummary;
+    } catch (error) {
+      console.error('Error fetching overview summary from PostgreSQL:', error);
       throw error;
     }
   }

@@ -19,7 +19,7 @@ import { aivenDatabase } from '../services/AivenDatabaseService';
 const TRANSACTIONS_PER_PAGE = 50;
 
 const HistoryPage: React.FC = () => {
-  const { user, transactions, deleteTransactionsByIds, companyNames, locations, manualSync, syncStatus, personNames, vault, addForwardEntry } = useAppContext();
+  const { user, transactions, deleteTransactionsByIds, companyNames, locations, manualSync, syncStatus, personNames, vault, addForwardEntry, serverOverview } = useAppContext();
   const location = useLocation();
 
   const [searchTerm, setSearchTerm] = useState('');
@@ -370,6 +370,33 @@ const HistoryPage: React.FC = () => {
   }, [filteredTransactions]);
 
   const totals = useMemo(() => {
+    const canUseServerAllTime =
+      showAllDates &&
+      filterYear === 'all' &&
+      filterMonth === 'all' &&
+      filterDay === 'all' &&
+      filterCompany === 'all' &&
+      filterType === 'all' &&
+      filterRecorder === 'all' &&
+      !searchTerm.trim() &&
+      Boolean(serverOverview?.historyCashTotals);
+
+    if (canUseServerAllTime && serverOverview?.historyCashTotals) {
+      const base = filterLocation === 'all'
+        ? serverOverview.historyCashTotals.total
+        : (serverOverview.historyCashTotals.byLocation[filterLocation.toUpperCase()] || { totalCredit: 0, totalDebit: 0, netBalance: 0, txCount: 0 });
+      let totalCredit = Number(base?.totalCredit) || 0;
+      let totalDebit = Number(base?.totalDebit) || 0;
+      mainHistoryTransactions.forEach(tx => {
+        const idStr = String(tx.id);
+        if (tx.isSynced || (!idStr.startsWith('temp_') && !idStr.startsWith('recovered_'))) return;
+        if (filterLocation !== 'all' && tx.location.toUpperCase() !== filterLocation.toUpperCase()) return;
+        if (tx.type === 'credit') totalCredit += tx.amount;
+        else totalDebit += tx.amount;
+      });
+      return { totalCredit, totalDebit, netBalance: totalCredit - totalDebit };
+    }
+
     const totalCredit = filteredTransactions
       .filter(tx => tx.type === 'credit')
       .reduce((sum, tx) => sum + tx.amount, 0);
@@ -381,7 +408,7 @@ const HistoryPage: React.FC = () => {
     const netBalance = totalCredit - totalDebit;
 
     return { totalCredit, totalDebit, netBalance };
-  }, [filteredTransactions]);
+  }, [filteredTransactions, showAllDates, filterYear, filterMonth, filterDay, filterCompany, filterLocation, filterType, filterRecorder, searchTerm, serverOverview, mainHistoryTransactions]);
 
   const forwardBalanceData = useMemo(() => {
     if (!forwardDate) return { net: 0, credit: 0, debit: 0 };

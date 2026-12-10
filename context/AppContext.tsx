@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, ReactNode, useMemo, useRef } from 'react';
-import { Transaction, NoteCounts } from '../types';
+import { Transaction, NoteCounts, OverviewSummary } from '../types';
 import { COMPANY_NAMES as defaultCompanyNames, LOCATIONS, DENOMINATIONS, BANK_NAMES, BANK_LOGOS } from '../constants';
 import { aivenDatabase } from '../services/AivenDatabaseService';
 import { useAuth, User } from './AuthContext';
@@ -38,6 +38,8 @@ interface AppContextType {
   manualSync: (forceFull?: boolean) => Promise<void>;
   clearLocalDB: () => Promise<void>;
   bankBalances: Record<string, number>;
+  serverOverview: OverviewSummary | null;
+  hasFullHistoryLoaded: boolean;
   totalSystemCount: number;
   reconnectSocket: () => void;
   addBank: (name: string, logo?: string) => Promise<void>;
@@ -302,6 +304,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
   // The PostgreSQL inventory is the authoritative all-history vault for the
   // administrator. Other users retain their privacy-scoped local calculation.
   const [databaseVault, setDatabaseVault] = useState<NoteCounts | null>(null);
+  const [serverOverview, setServerOverview] = useState<OverviewSummary | null>(null);
   const [hasFullHistoryLoaded, setHasFullHistoryLoaded] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const isSubmittingRef = useRef(false);
@@ -836,18 +839,65 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       .catch(error => console.warn('Cash note inventory refresh failed:', error));
   };
 
-  // ✅ Vault fast update: Full history load hone par local calculatedVault exact hai (0ms optimistic updates).
-  // Jab tak fresh device par full history background mein load ho rahi hai, server databaseVault use karo.
-  const vault = useMemo(() => {
-    if (hasFullHistoryLoaded) {
-      return calculatedVault;
+  const refreshServerOverview = () => {
+    if (!currentUser) {
+      setServerOverview(null);
+      return Promise.resolve();
     }
+    return aivenDatabase.getOverviewSummary()
+      .then(overview => {
+        if (overview && typeof overview === 'object') {
+          setServerOverview(overview);
+        }
+      })
+      .catch(error => console.warn('Overview summary refresh failed:', error));
+  };
+
+  // Authoritative PostgreSQL summary tables (`cash_note_inventory_by_user` & `bank_balance_summary`)
+  // ensure Vault and Accounts remain 100% exact even when only recent slices are loaded.
+  const vault = useMemo(() => {
     if (databaseVault !== null) {
-      return { ...initializeVault(), ...databaseVault };
+      const next = { ...initializeVault(), ...databaseVault };
+      allTransactions.forEach(tx => {
+        const idStr = String(tx.id);
+        if (!tx.isSynced && (idStr.startsWith('temp_') || idStr.startsWith('recovered_')) && isUserOwnTransaction(tx, currentUser, userIdentityKeys)) {
+          if (tx.paymentMethod === 'cash' && tx.breakdown && typeof tx.breakdown === 'object') {
+            for (const denomStr in tx.breakdown) {
+              const denom = parseInt(denomStr, 10);
+              const count = Number((tx.breakdown as any)[denomStr] ?? (tx.breakdown as any)[denom] ?? 0);
+              if (!isNaN(denom) && !isNaN(count) && DENOMINATIONS.includes(denom)) {
+                next[denom] = (next[denom] || 0) + (tx.type === 'credit' ? count : -count);
+              }
+            }
+          }
+        }
+      });
+      return next;
     }
     return calculatedVault;
-  }, [databaseVault, calculatedVault, hasFullHistoryLoaded]);
-  const bankBalances = useMemo(() => recalculateBankBalances(allTransactions), [allTransactions, recalculateBankBalances]);
+  }, [databaseVault, calculatedVault, allTransactions, currentUser, userIdentityKeys]);
+
+  const bankBalances = useMemo(() => {
+    if (serverOverview?.bankBalances) {
+      const balances: Record<string, number> = {};
+      allBankNames.forEach((name: string) => { balances[name] = 0; });
+      Object.entries(serverOverview.bankBalances).forEach(([bank, bal]) => {
+        balances[bank] = Number(bal) || 0;
+      });
+      const pendingNew = allTransactions.filter(tx => {
+        const idStr = String(tx.id);
+        return !tx.isSynced && (idStr.startsWith('temp_') || idStr.startsWith('recovered_'));
+      });
+      if (pendingNew.length > 0) {
+        const delta = recalculateBankBalances(pendingNew);
+        Object.entries(delta).forEach(([bank, amt]) => {
+          balances[bank] = (balances[bank] || 0) + (Number(amt) || 0);
+        });
+      }
+      return balances;
+    }
+    return recalculateBankBalances(allTransactions);
+  }, [serverOverview, allBankNames, allTransactions, recalculateBankBalances]);
 
   const personNames = useMemo(() => {
     const names = new Set(transactions.map(tx => tx.person).filter(Boolean) as string[]);
@@ -964,6 +1014,11 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
 
       setDatabaseConnected(true);
       void syncSharedSettings();
+      void refreshScopedDatabaseVault();
+      void refreshServerOverview();
+      if (isFullSync) {
+        setHasFullHistoryLoaded(true);
+      }
 
       const syncedFromServer = fetchedTransactions.map(tx => normalizeTransactionBank({ ...tx, isSynced: true }));
 
@@ -1035,6 +1090,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         realtimeSync.disconnect();
         setAllTransactions([]);
         setDatabaseVault(null);
+        setServerOverview(null);
         setHasFullHistoryLoaded(false);
         setDatabaseConnected(false);
         setSyncStatus('idle');
@@ -1050,6 +1106,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       console.log('🔄 Account switched! Clearing previous user data...');
       setAllTransactions([]);
       setDatabaseVault(null);
+      setServerOverview(null);
       setHasFullHistoryLoaded(false);
       setDatabaseConnected(false);
       setSyncStatus('idle');
@@ -1079,9 +1136,6 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         if (localTransactions && localTransactions.length > 0) {
           const sortedLocal = sortTransactionsByDate(filterDeletedIds(localTransactions));
           setAllTransactions(sortedLocal);
-          if (localTransactions.length > 1000) {
-            setHasFullHistoryLoaded(true);
-          }
           console.log(`✅ LocalDB se ${sortedLocal.length} transactions loaded.`);
         }
 
@@ -1092,8 +1146,9 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         void syncSharedSettings();
         console.log('📥 Initial Sync: fetching the newest 1,000 PostgreSQL records.');
         const fetched: Transaction[] = await aivenDatabase.getRecentTransactions(1_000);
-        // Seven rows only: this never delays the first transaction screen.
+        // Fetch authoritative PostgreSQL summaries (Vault, Accounts, Companies, All-Time totals)
         void refreshScopedDatabaseVault();
+        void refreshServerOverview();
 
         setDatabaseConnected(true);
 
@@ -1120,6 +1175,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
           if (recoveredChanges > 0) {
             console.log(`✅ App-open durable recovery applied ${recoveredChanges} missed change(s).`);
             void refreshScopedDatabaseVault();
+            void refreshServerOverview();
           }
 
           if (fetched.length < 1_000) {
@@ -1305,6 +1361,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         // transaction history request, so a temporary inventory failure cannot
         // block normal transaction synchronization.
         void refreshScopedDatabaseVault();
+        void refreshServerOverview();
         if (force) {
           void syncSharedSettings();
         }
@@ -1391,6 +1448,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
         // Har user (admin samet) sirf apne user-scoped notes reload karega,
         // kisi dusre user ke notes unke Total Vault display ka hissa nahi banenge
         void refreshScopedDatabaseVault();
+        void refreshServerOverview();
 
         // Reconnect par ya manual reconciliation par full database refresh karo.
         // Yeh missed background events ko APK mein wapas le aata hai.
@@ -1632,13 +1690,8 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       await saveToLocalWithRetry(newTransaction);
 
       // ✅ STEP 2: UI turant update karo (LocalDB save ke baad)
+      // `vault` and `bankBalances` automatically overlay unsynced temp_ entries without waiting for server.
       setAllTransactions(prev => [newTransaction, ...prev].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()));
-
-      // ✅ OPTIMISTIC VAULT: Cash transaction add hote hi vault turant update karo
-      // Server ka wait nahi karna — databaseVault already loaded ho to apply karo
-      if (newTransaction.paymentMethod === 'cash' && newTransaction.breakdown) {
-        applyBreakdownToVault(newTransaction.breakdown as Record<string, number>, newTransaction.type as 'credit' | 'debit', 1);
-      }
 
       // Lock transaction ID so background auto-sync doesn't concurrently process or double-upload it
       activeProcessingTransactionIdsRef.current.add(tempId);
@@ -1696,6 +1749,8 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
           });
           setDatabaseConnected(true);
           realtimeSync.notifyUpdate({ action: 'add', transaction: finalTx });
+          void refreshScopedDatabaseVault();
+          void refreshServerOverview();
         } catch (e) {
           // Keep the local isSynced:false record so the normal sync queue can retry it.
           setDatabaseConnected(false);
@@ -1810,6 +1865,10 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
 
         setDatabaseConnected(Boolean(serverIdDebit && serverIdCredit));
         setSyncStatus(serverIdDebit && serverIdCredit ? 'success' : 'idle');
+        if (serverIdDebit || serverIdCredit) {
+          void refreshScopedDatabaseVault();
+          void refreshServerOverview();
+        }
       } finally {
         activeProcessingTransactionIdsRef.current.delete(debitTempId);
         activeProcessingTransactionIdsRef.current.delete(creditTempId);
@@ -1909,6 +1968,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
             }
           }
           setDatabaseConnected(allWritesSucceeded);
+          void refreshServerOverview();
         } finally {
           activeProcessingTransactionIdsRef.current.delete(id1);
           activeProcessingTransactionIdsRef.current.delete(id2);
@@ -2066,6 +2126,8 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
           transaction: txToBroadcast,
           previousTransaction: capturedOriginal
         });
+        void refreshScopedDatabaseVault();
+        void refreshServerOverview();
       } catch (error) {
         console.error(`❌ Transaction update failed:`, error);
         throw error;
@@ -2128,6 +2190,8 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
       } else if (queuedDeleteResult.confirmedIds.length > 0) {
         console.log(`✅ PostgreSQL delete confirmed for ${queuedDeleteResult.confirmedIds.length} transaction(s).`);
         lastFetchTimeRef.current = 0;
+        void refreshScopedDatabaseVault();
+        void refreshServerOverview();
       }
     } catch (error) {
       setDatabaseConnected(false);
@@ -2266,7 +2330,9 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     manualSync,
     clearLocalDB,
     bankBalances,
-    totalSystemCount: allTransactions.length,
+    serverOverview,
+    hasFullHistoryLoaded,
+    totalSystemCount: serverOverview?.allTimeGrandTotals?.txCount || allTransactions.length,
     reconnectSocket: () => realtimeSync.reconnect(),
     addBank,
     deleteBank,

@@ -256,7 +256,7 @@ const AddAccountModal: React.FC<{
 /*  MAIN PAGE                                             */
 /* ══════════════════════════════════════════════════════ */
 const AccountsPage: React.FC = () => {
-  const { user, transactions, bankBalances, addTransaction, settleBankBalance, locations, allBankNames, allBankLogos, addBank, deleteBank, updateBank } = useAppContext();
+  const { user, transactions, bankBalances, serverOverview, addTransaction, settleBankBalance, locations, allBankNames, allBankLogos, addBank, deleteBank, updateBank } = useAppContext();
   const navigate = useNavigate();
 
   const [transferModal, setTransferModal] = useState<{ from?: string; to?: string; service?: string } | null>(null);
@@ -279,20 +279,29 @@ const AccountsPage: React.FC = () => {
   const getBankBalance = (bank: string): number => {
     if (bank === 'ALI ENTERPRISES') {
       const banksToShow = ['ALI ENTERPRISES', 'BOB', 'AXIS'];
-      const masterTxs = transactions.filter(tx => {
+      const matchesAliMaster = (tx: any) => {
         if (!(tx.bank && banksToShow.includes(tx.bank))) return false;
         if (tx.bank === 'ALI ENTERPRISES') return true;
         if (tx.company === 'INTERNAL TRANSFER') return false;
         const p = (tx.person || '').toUpperCase();
         return p.includes('APB') || p.includes('ABP');
-      });
-      return masterTxs.reduce((s, tx) => {
+      };
+      const sumAliMasterTxs = (list: any[]) => list.filter(matchesAliMaster).reduce((s, tx) => {
         const isDeposit = !tx.company || tx.company === 'NA';
         const isIn = tx.paymentMethod === 'upi'
           ? tx.type === 'credit'
           : isDeposit ? tx.type === 'debit' : tx.type === 'credit';
         return s + (isIn ? tx.amount : -tx.amount);
       }, 0);
+
+      if (serverOverview?.aliMasterStats) {
+        const pendingTxs = transactions.filter(tx => {
+          const idStr = String(tx.id);
+          return !tx.isSynced && (idStr.startsWith('temp_') || idStr.startsWith('recovered_'));
+        });
+        return (Number(serverOverview.aliMasterStats.netBalance) || 0) + sumAliMasterTxs(pendingTxs);
+      }
+      return sumAliMasterTxs(transactions);
     }
     if (bank === 'FINO') {
       return (bankBalances[bank] || 0)
@@ -309,7 +318,13 @@ const AccountsPage: React.FC = () => {
     const lastTxMap: Record<string, number> = {};
     banks.forEach(bank => {
       const lastTx = transactions.find(tx => tx.bank === bank);
-      lastTxMap[bank] = lastTx ? new Date(lastTx.date).getTime() : 0;
+      const localTs = lastTx ? new Date(lastTx.date).getTime() : 0;
+      let serverDate = serverOverview?.bankStats?.[bank]?.lastTxDate || '';
+      if (bank === 'FINO' && serverOverview?.finoMasterStats?.lastTxDate) {
+        serverDate = serverOverview.finoMasterStats.lastTxDate;
+      }
+      const serverTs = serverDate ? new Date(serverDate).getTime() : 0;
+      lastTxMap[bank] = Math.max(localTs, serverTs);
     });
 
     return [...banks].sort((a, b) => {
@@ -317,7 +332,7 @@ const AccountsPage: React.FC = () => {
       if (b === 'ALI ENTERPRISES') return 1;
       return (lastTxMap[b] || 0) - (lastTxMap[a] || 0);
     });
-  }, [allBankNames, transactions]);
+  }, [allBankNames, transactions, serverOverview]);
 
   const { grandTotal, positiveTotal, negativeTotal } = useMemo(() => {
     let pos = 0, neg = 0;
@@ -326,9 +341,18 @@ const AccountsPage: React.FC = () => {
       if (bal >= 0) pos += bal; else neg += bal;
     });
     return { grandTotal: pos + neg, positiveTotal: pos, negativeTotal: neg };
-  }, [bankBalances, transactions, visibleBanks]);
+  }, [bankBalances, serverOverview, transactions, visibleBanks]);
 
   const totalCommission = useMemo(() => {
+    if (!commissionDate && serverOverview) {
+      const pendingCommission = transactions
+        .filter(tx => {
+          const idStr = String(tx.id);
+          return !tx.isSynced && (idStr.startsWith('temp_') || idStr.startsWith('recovered_')) && tx.company === 'COMMISSION';
+        })
+        .reduce((sum, tx) => sum + (tx.type === 'credit' ? tx.amount : -tx.amount), 0);
+      return (Number(serverOverview.commissionTotalAllTime) || 0) + pendingCommission;
+    }
     return transactions
       .filter(tx => tx.company === 'COMMISSION')
       .filter(tx => {
@@ -340,7 +364,7 @@ const AccountsPage: React.FC = () => {
         return `${yyyy}-${mm}-${dd}` === commissionDate;
       })
       .reduce((sum, tx) => sum + (tx.type === 'credit' ? tx.amount : -tx.amount), 0);
-  }, [transactions, commissionDate]);
+  }, [transactions, commissionDate, serverOverview]);
 
   /* ── transfer handler ── */
   const handleConfirmTransfer = async (from: string, to: string, amount: number, service: string) => {

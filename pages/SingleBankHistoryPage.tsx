@@ -12,7 +12,7 @@ const TRANSACTIONS_PER_PAGE = 50;
 
 const SingleBankHistoryPage: React.FC = () => {
   const { bankName } = useParams<{ bankName: string }>();
-  const { user, transactions, settleBankBalance, deleteTransactionsByIds, locations, bankBalances, companyNames } = useAppContext();
+  const { user, transactions, settleBankBalance, deleteTransactionsByIds, locations, bankBalances, companyNames, serverOverview } = useAppContext();
 
   const INTERNAL_POOL_BANKS = ['A K', 'S A', 'M A', 'LAXMAN', 'ALI ENTERPRISES', 'FINO', 'SACHIN'];
   const isInternalPool = bankName && INTERNAL_POOL_BANKS.includes(bankName);
@@ -138,9 +138,50 @@ const SingleBankHistoryPage: React.FC = () => {
     }).reduce((sum, tx) => sum + (isBankCredit(tx) ? tx.amount : -tx.amount), 0);
   }, [matchesAccountStatement, isBankCredit]);
 
+  const serverBankSummary = useMemo(() => {
+    if (!serverOverview) return null;
+    if (bankName === 'ALI ENTERPRISES' && serverOverview.aliMasterStats) {
+      return serverOverview.aliMasterStats;
+    }
+    if (bankName === 'FINO' && serverOverview.finoMasterStats) {
+      return serverOverview.finoMasterStats;
+    }
+    const aggregated = { totalIn: 0, totalOut: 0, netBalance: 0, txCount: 0, lastTxDate: '' };
+    let matched = false;
+    banksForThisAccount.forEach(b => {
+      const stat = serverOverview.bankStats?.[b.toUpperCase()];
+      if (stat) {
+        matched = true;
+        aggregated.totalIn += Number(stat.totalIn) || 0;
+        aggregated.totalOut += Number(stat.totalOut) || 0;
+        aggregated.netBalance += Number(stat.netBalance) || 0;
+        aggregated.txCount += Number(stat.txCount) || 0;
+      }
+    });
+    return matched ? aggregated : null;
+  }, [serverOverview, bankName, banksForThisAccount]);
+
+  const useServerBankTotals =
+    Boolean(serverBankSummary) &&
+    !startDate &&
+    !endDate &&
+    !searchTerm.trim() &&
+    !selectedCompany &&
+    !showOnlyCommission;
+
   const { openingBalance, periodNet, closingBalance } = useMemo(() => {
     const startBoundary = startDate ? new Date(`${startDate}T00:00:00`) : null;
     const endBoundary = endDate ? new Date(`${endDate}T23:59:59.999`) : null;
+    if (useServerBankTotals && serverBankSummary) {
+      const pendingDelta = transactions
+        .filter(tx => {
+          const idStr = String(tx.id);
+          return !tx.isSynced && (idStr.startsWith('temp_') || idStr.startsWith('recovered_')) && matchesAccountStatement(tx);
+        })
+        .reduce((sum, tx) => sum + (isBankCredit(tx) ? tx.amount : -tx.amount), 0);
+      const net = (Number(serverBankSummary.netBalance) || 0) + pendingDelta;
+      return { openingBalance: 0, periodNet: net, closingBalance: net };
+    }
     const opBal = startBoundary ? calculateBalanceForRange(transactions, null, null, startBoundary) : 0;
     const pNet = calculateBalanceForRange(transactions, startBoundary, endBoundary, null);
     const clBal = calculateBalanceForRange(transactions, null, endBoundary, null);
@@ -150,9 +191,21 @@ const SingleBankHistoryPage: React.FC = () => {
       periodNet: pNet,
       closingBalance: clBal
     };
-  }, [transactions, startDate, endDate, calculateBalanceForRange]);
+  }, [transactions, startDate, endDate, calculateBalanceForRange, useServerBankTotals, serverBankSummary, matchesAccountStatement, isBankCredit]);
 
   const stats = useMemo(() => {
+    if (useServerBankTotals && serverBankSummary) {
+      let totalIn = Number(serverBankSummary.totalIn) || 0;
+      let totalOut = Number(serverBankSummary.totalOut) || 0;
+      transactions.forEach(tx => {
+        const idStr = String(tx.id);
+        if (!tx.isSynced && (idStr.startsWith('temp_') || idStr.startsWith('recovered_')) && matchesAccountStatement(tx)) {
+          if (isBankCredit(tx)) totalIn += tx.amount;
+          else totalOut += tx.amount;
+        }
+      });
+      return { credits: totalIn, debits: totalOut };
+    }
     let totalIn = 0;
     let totalOut = 0;
 
@@ -165,7 +218,7 @@ const SingleBankHistoryPage: React.FC = () => {
     });
 
     return { credits: totalIn, debits: totalOut };
-  }, [bankTransactions, isBankCredit]);
+  }, [bankTransactions, isBankCredit, useServerBankTotals, serverBankSummary, transactions, matchesAccountStatement]);
 
   const currencyFormatter = new Intl.NumberFormat('en-IN', {
     style: 'currency',

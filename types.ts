@@ -32,3 +32,61 @@ export interface CompanySummary {
   totalDebit: number;
   netBalance: number;
 }
+
+export interface ServerCompanySummaryRow {
+  displayName: string;
+  location: string;
+  companyName: string;
+  totalCredit: number;
+  totalDebit: number;
+  cashIn: number;
+  cashOut: number;
+  upiIn: number;
+  upiOut: number;
+  netBalance: number;
+  transactionCount: number;
+  lastTransactionDate: string;
+}
+
+export interface ServerBankStatRow {
+  totalIn: number;
+  totalOut: number;
+  netBalance: number;
+  txCount: number;
+  lastTxDate: string;
+}
+
+export interface ServerLocationTotalsRow {
+  credit: number;
+  debit: number;
+  net: number;
+  cashIn: number;
+  cashOut: number;
+  upiIn: number;
+  upiOut: number;
+  txCount: number;
+}
+
+export interface ServerHistoryCashTotalsRow {
+  totalCredit: number;
+  totalDebit: number;
+  netBalance: number;
+  txCount: number;
+}
+
+export interface OverviewSummary {
+  isAdmin: boolean;
+  companySummaries: ServerCompanySummaryRow[];
+  allTimeLocationTotals: Record<string, ServerLocationTotalsRow>;
+  allTimeGrandTotals: ServerLocationTotalsRow;
+  commissionTotalAllTime: number;
+  bankBalances: Record<string, number>;
+  bankStats: Record<string, ServerBankStatRow>;
+  aliMasterStats: ServerBankStatRow;
+  finoMasterStats: ServerBankStatRow;
+  historyCashTotals: {
+    byLocation: Record<string, ServerHistoryCashTotalsRow>;
+    total: ServerHistoryCashTotalsRow;
+  };
+  updatedAt?: string | null;
+}

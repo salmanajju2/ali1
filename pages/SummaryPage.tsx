@@ -21,7 +21,7 @@ const fmt = (n: number) =>
   new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 0 }).format(n);
 
 const SummaryPage: React.FC = () => {
-  const { transactions, locations, user, userIdentityKeys } = useAppContext();
+  const { transactions, locations, user, userIdentityKeys, serverOverview } = useAppContext();
   const [selectedLocation, setSelectedLocation] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [filterStartDate, setFilterStartDate] = useState<string>('');
@@ -40,10 +40,33 @@ const SummaryPage: React.FC = () => {
       return userIdentityKeys.has(rb) || userIdentityKeys.has(crb);
     };
 
-
     const acc: Record<string, any> = {};
 
-    transactions
+    const useServerSummary =
+      !filterStartDate &&
+      !filterEndDate &&
+      !searchTerm.trim() &&
+      Boolean(serverOverview?.companySummaries);
+
+    if (useServerSummary && serverOverview) {
+      const targetLoc = (activeLocation || '').trim().toUpperCase();
+      serverOverview.companySummaries.forEach(row => {
+        if (row.location !== targetLoc) return;
+        const compUpper = row.companyName.toUpperCase();
+        if (compUpper.includes('INTERNAL TRANSFER') || compUpper.includes('COMMISSION')) return;
+        const key = `${row.companyName} ${activeLocation}`;
+        acc[key] = { ...row, displayName: key };
+      });
+    }
+
+    const sourceTxs = useServerSummary
+      ? transactions.filter(tx => {
+          const idStr = String(tx.id);
+          return !tx.isSynced && (idStr.startsWith('temp_') || idStr.startsWith('recovered_'));
+        })
+      : transactions;
+
+    sourceTxs
       .filter(tx => tx.location === activeLocation && tx.company && tx.company !== 'NA')
       .filter(isVisible)
       .filter(tx => {
@@ -104,7 +127,35 @@ const SummaryPage: React.FC = () => {
       .filter(s => !s.companyName.toUpperCase().includes('INTERNAL TRANSFER'))
       .filter(s => !s.companyName.toUpperCase().includes('COMMISSION'))
       .sort((a, b) => new Date(b.lastTransactionDate).getTime() - new Date(a.lastTransactionDate).getTime());
-  }, [transactions, activeLocation, searchTerm, filterStartDate, filterEndDate, user]);
+  }, [transactions, activeLocation, searchTerm, filterStartDate, filterEndDate, user, userIdentityKeys, serverOverview]);
+
+  const allLocationsGrandTotals = useMemo(() => {
+    if (!serverOverview?.allTimeLocationTotals) return null;
+    const locationRows = Object.values(serverOverview.allTimeLocationTotals) as Array<{
+      credit?: number;
+      debit?: number;
+      net?: number;
+    }>;
+    const base = locationRows.reduce<{ credit: number; debit: number; net: number }>(
+      (s, loc) => ({
+        credit: s.credit + (Number(loc?.credit) || 0),
+        debit: s.debit + (Number(loc?.debit) || 0),
+        net: s.net + (Number(loc?.net) || 0),
+      }),
+      { credit: 0, debit: 0, net: 0 }
+    );
+    transactions.forEach(tx => {
+      const idStr = String(tx.id);
+      if (tx.isSynced || (!idStr.startsWith('temp_') && !idStr.startsWith('recovered_'))) return;
+      if (!tx.company || tx.company === 'NA') return;
+      const upperComp = tx.company.toUpperCase();
+      if (upperComp.includes('INTERNAL TRANSFER') || upperComp.includes('COMMISSION')) return;
+      if (tx.type === 'credit') base.credit += tx.amount;
+      else base.debit += tx.amount;
+      base.net = base.credit - base.debit;
+    });
+    return base;
+  }, [serverOverview, transactions]);
 
   const matchingTransactions = useMemo(() => {
     if (!searchTerm) return [];
@@ -251,7 +302,14 @@ const SummaryPage: React.FC = () => {
 
       {/* ── Totals Hero ── */}
       <div className="relative overflow-hidden p-5" style={{background:'white',border:'1px solid #E0E7FF',borderRadius:'2rem',boxShadow:'0 8px 32px rgba(99,102,241,0.08)'}}>
-        <p className="relative text-[9px] font-black uppercase tracking-widest mb-4" style={{color:'#9CA3AF'}}>Location Summary</p>
+        <div className="relative flex flex-wrap items-center justify-between gap-2 mb-4">
+          <p className="text-[9px] font-black uppercase tracking-widest" style={{color:'#9CA3AF'}}>Location Summary · {activeLocation || 'All'}</p>
+          {allLocationsGrandTotals && (
+            <p className="text-[9px] font-black uppercase tracking-wider px-2.5 py-1 rounded-full" style={{background:'#F5F7FF',border:'1px solid #E0E7FF',color:'#4F46E5'}}>
+              All-Time: <span className="text-emerald-600">+{fmt(allLocationsGrandTotals.credit)}</span> · <span className="text-rose-600">-{fmt(allLocationsGrandTotals.debit)}</span>
+            </p>
+          )}
+        </div>
         <div className="relative grid grid-cols-3 gap-1.5 sm:gap-2">
           {[
             { label: 'Total IN', value: totals.credit, color: 'text-emerald-600', upi: totals.upiIn, cash: totals.cashIn },
