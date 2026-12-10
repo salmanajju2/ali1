@@ -588,8 +588,29 @@ function mergeRowsByIdDesc(shardResults, limit = 0) {
   return limit > 0 ? sorted.slice(0, limit) : sorted;
 }
 
+function combineInventorySnapshots(snapshots) {
+  const counts = {};
+  let totalValue = 0;
+  let updatedAt = null;
+  for (const snap of snapshots) {
+    if (!snap || typeof snap !== 'object') continue;
+    for (const [denomStr, rawCount] of Object.entries(snap.counts || {})) {
+      const denomination = Number(denomStr);
+      const count = Number(rawCount) || 0;
+      counts[denomination] = (counts[denomination] || 0) + count;
+      totalValue += denomination * count;
+    }
+    if (snap.updatedAt && (!updatedAt || new Date(snap.updatedAt).getTime() > new Date(updatedAt).getTime())) {
+      updatedAt = snap.updatedAt;
+    }
+  }
+  return { counts, totalValue, updatedAt };
+}
+
 let archiveEpoch = 1;
 let archiveChangedAt = 0;
+let lastKnownArchiveGlobalInv = null;
+const lastKnownArchiveUserInv = new Map();
 function markArchiveMutated() {
   archiveEpoch += 1;
   archiveChangedAt = Date.now();
@@ -603,13 +624,28 @@ async function getCashNoteInventorySnapshot() {
     FROM cash_note_inventory
     ORDER BY denomination DESC
   `;
-  const [hotResults, archiveResults] = await Promise.all([
-    cacheStore.getOrSet(`ali:inv:hot:global:e${epoch}`, 120, () => dbManager.queryHotShards(hotSql)),
-    dbManager.archiveEntries.length > 0
-      ? cacheStore.getOrSet(`ali:inv:arch:global:ae${archiveEpoch}`, 3600, () => dbManager.queryArchiveShards(hotSql), { memoryOnly: true })
-      : Promise.resolve([]),
-  ]);
-  return sumInventorySnapshots([...hotResults, ...archiveResults]);
+  const hotSnapPromise = cacheStore.getOrSet(`ali:inv:hot:global:e${epoch}`, 120, async () => {
+    const res = await dbManager.queryHotShards(hotSql);
+    return sumInventorySnapshots(res);
+  });
+
+  const archiveSnapPromise = dbManager.archiveEntries.length > 0
+    ? cacheStore.getOrSet(`ali:inv:arch:global:ae${archiveEpoch}`, 3600, async () => {
+        const res = await dbManager.queryArchiveShards(hotSql);
+        const snap = sumInventorySnapshots(res);
+        lastKnownArchiveGlobalInv = snap;
+        return snap;
+      }, { memoryOnly: true }).catch((err) => {
+        if (lastKnownArchiveGlobalInv) {
+          console.warn('⚠️ Archive global vault unavailable; using cached archive snapshot:', err?.message || err);
+          return lastKnownArchiveGlobalInv;
+        }
+        throw err;
+      })
+    : Promise.resolve(null);
+
+  const [hotSnap, archiveSnap] = await Promise.all([hotSnapPromise, archiveSnapPromise]);
+  return combineInventorySnapshots([hotSnap, archiveSnap]);
 }
 
 // This endpoint transfers only seven denomination rows. It is used for the
@@ -644,13 +680,29 @@ async function getUserCashNoteInventorySnapshot(identityValues) {
     GROUP BY denominations.denomination
     ORDER BY denominations.denomination DESC
   `;
-  const [hotResults, archiveResults] = await Promise.all([
-    cacheStore.getOrSet(`ali:inv:hot:user:e${epoch}:${keysHash}`, 120, () => dbManager.queryHotShards(userInvSql, [ownerKeys])),
-    dbManager.archiveEntries.length > 0
-      ? cacheStore.getOrSet(`ali:inv:arch:user:ae${archiveEpoch}:${keysHash}`, 3600, () => dbManager.queryArchiveShards(userInvSql, [ownerKeys]), { memoryOnly: true })
-      : Promise.resolve([]),
-  ]);
-  return sumInventorySnapshots([...hotResults, ...archiveResults]);
+  const hotSnapPromise = cacheStore.getOrSet(`ali:inv:hot:user:e${epoch}:${keysHash}`, 120, async () => {
+    const res = await dbManager.queryHotShards(userInvSql, [ownerKeys]);
+    return sumInventorySnapshots(res);
+  });
+
+  const archiveSnapPromise = dbManager.archiveEntries.length > 0
+    ? cacheStore.getOrSet(`ali:inv:arch:user:ae${archiveEpoch}:${keysHash}`, 3600, async () => {
+        const res = await dbManager.queryArchiveShards(userInvSql, [ownerKeys]);
+        const snap = sumInventorySnapshots(res);
+        lastKnownArchiveUserInv.set(keysHash, snap);
+        return snap;
+      }, { memoryOnly: true }).catch((err) => {
+        const fallback = lastKnownArchiveUserInv.get(keysHash);
+        if (fallback) {
+          console.warn('⚠️ Archive user vault unavailable; using cached archive snapshot:', err?.message || err);
+          return fallback;
+        }
+        throw err;
+      })
+    : Promise.resolve(null);
+
+  const [hotSnap, archiveSnap] = await Promise.all([hotSnapPromise, archiveSnapPromise]);
+  return combineInventorySnapshots([hotSnap, archiveSnap]);
 }
 
 // The client supplies its Firebase display-name/email aliases. The database
