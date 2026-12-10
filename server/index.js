@@ -509,6 +509,7 @@ app.put('/api/settings/banks/:name', async (req, res) => {
       dbManager.scheduleMetadataMirror(`bank-rename-${oldName}`, (p) =>
         p.query(`UPDATE transactions SET bank = $2 WHERE upper(trim(bank)) = $1`, [oldName, newName])
       );
+      markArchiveMutated();
       if (renamedTransactions) {
         await cacheStore.bumpTxEpoch();
         publishTransactionEvent('sync', { reason: 'bank-renamed' });
@@ -587,17 +588,28 @@ function mergeRowsByIdDesc(shardResults, limit = 0) {
   return limit > 0 ? sorted.slice(0, limit) : sorted;
 }
 
+let archiveEpoch = 1;
+let archiveChangedAt = 0;
+function markArchiveMutated() {
+  archiveEpoch += 1;
+  archiveChangedAt = Date.now();
+}
+
 // 5. REST API for Transactions (PostgreSQL + Multi-Shard Capacity Rollover)
 async function getCashNoteInventorySnapshot() {
   const epoch = await cacheStore.getTxEpoch();
-  return cacheStore.getOrSet(`ali:inv:global:e${epoch}`, 120, async () => {
-    const shardResults = await dbManager.queryAllShards(`
-      SELECT denomination, note_count::float8 AS count, updated_at AS "updatedAt"
-      FROM cash_note_inventory
-      ORDER BY denomination DESC
-    `);
-    return sumInventorySnapshots(shardResults);
-  });
+  const hotSql = `
+    SELECT denomination, note_count::float8 AS count, updated_at AS "updatedAt"
+    FROM cash_note_inventory
+    ORDER BY denomination DESC
+  `;
+  const [hotResults, archiveResults] = await Promise.all([
+    cacheStore.getOrSet(`ali:inv:hot:global:e${epoch}`, 120, () => dbManager.queryHotShards(hotSql)),
+    dbManager.archiveEntries.length > 0
+      ? cacheStore.getOrSet(`ali:inv:arch:global:ae${archiveEpoch}`, 3600, () => dbManager.queryArchiveShards(hotSql), { memoryOnly: true })
+      : Promise.resolve([]),
+  ]);
+  return sumInventorySnapshots([...hotResults, ...archiveResults]);
 }
 
 // This endpoint transfers only seven denomination rows. It is used for the
@@ -619,23 +631,26 @@ async function getUserCashNoteInventorySnapshot(identityValues) {
   )].sort().slice(0, 8);
   const epoch = await cacheStore.getTxEpoch();
   const keysHash = createHash('sha1').update(ownerKeys.join('|')).digest('hex').slice(0, 16);
-  return cacheStore.getOrSet(`ali:inv:user:e${epoch}:${keysHash}`, 120, async () => {
-    const shardResults = await dbManager.queryAllShards(`
-      WITH denominations(denomination) AS (VALUES (500), (200), (100), (50), (20), (10), (1))
-      SELECT
-        denominations.denomination,
-        COALESCE(SUM(inventory.note_count), 0)::float8 AS count,
-        MAX(inventory.updated_at) AS "updatedAt"
-      FROM denominations
-      LEFT JOIN cash_note_inventory_by_user AS inventory
-        ON inventory.denomination = denominations.denomination
-        AND inventory.owner_key = ANY($1::text[])
-      GROUP BY denominations.denomination
-      ORDER BY denominations.denomination DESC
-    `, [ownerKeys]);
-
-    return sumInventorySnapshots(shardResults);
-  });
+  const userInvSql = `
+    WITH denominations(denomination) AS (VALUES (500), (200), (100), (50), (20), (10), (1))
+    SELECT
+      denominations.denomination,
+      COALESCE(SUM(inventory.note_count), 0)::float8 AS count,
+      MAX(inventory.updated_at) AS "updatedAt"
+    FROM denominations
+    LEFT JOIN cash_note_inventory_by_user AS inventory
+      ON inventory.denomination = denominations.denomination
+      AND inventory.owner_key = ANY($1::text[])
+    GROUP BY denominations.denomination
+    ORDER BY denominations.denomination DESC
+  `;
+  const [hotResults, archiveResults] = await Promise.all([
+    cacheStore.getOrSet(`ali:inv:hot:user:e${epoch}:${keysHash}`, 120, () => dbManager.queryHotShards(userInvSql, [ownerKeys])),
+    dbManager.archiveEntries.length > 0
+      ? cacheStore.getOrSet(`ali:inv:arch:user:ae${archiveEpoch}:${keysHash}`, 3600, () => dbManager.queryArchiveShards(userInvSql, [ownerKeys]), { memoryOnly: true })
+      : Promise.resolve([]),
+  ]);
+  return sumInventorySnapshots([...hotResults, ...archiveResults]);
 }
 
 // The client supplies its Firebase display-name/email aliases. The database
@@ -757,15 +772,19 @@ app.get('/api/transactions/history', async (req, res) => {
 // Endpoint to fetch transactions modified since a given timestamp (for direct SQL edits)
 app.get('/api/transactions/modified-since', async (req, res) => {
   const since = req.query.since ? new Date(String(req.query.since)) : new Date(0);
+  const safeSince = isNaN(since.getTime()) ? new Date(0) : since;
   const limit = Math.min(parseTransactionLimit(req.query.limit, 200), 1000);
   await withDatabase(res, async () => {
-    const shardResults = await dbManager.queryAllShards(`
+    // Only query cold archive DB if an archive edit/delete happened after `since`
+    const includeArchive = archiveChangedAt > 0 && archiveChangedAt > safeSince.getTime();
+    const runner = includeArchive ? dbManager.queryAllShards : dbManager.queryHotShards;
+    const shardResults = await runner(`
       SELECT ${transactionSummaryFields}, updated_at AS "updatedAt"
       FROM transactions
       WHERE updated_at > $1
       ORDER BY updated_at ASC
       LIMIT $2
-    `, [isNaN(since.getTime()) ? new Date(0) : since, limit]);
+    `, [safeSince, limit]);
     const combined = shardResults
       .flatMap(({ result }) => result.rows)
       .sort((a, b) => new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime())
@@ -783,7 +802,8 @@ app.get('/api/transactions/changes', async (req, res) => {
   await withDatabase(res, async () => {
     const epoch = await cacheStore.getTxEpoch();
     const payload = await cacheStore.getOrSet(`ali:tx:changes:e${epoch}:a${after}:l${limit}`, 60, async () => {
-      const shardResults = await dbManager.queryAllShards(`
+      // Only active Neon shards participate in live change-cursor polling; archive edits broadcast via Socket.IO & archiveChangedAt.
+      const shardResults = await dbManager.queryHotShards(`
         SELECT
           c.change_id::text AS cursor,
           c.action AS "changeAction",
@@ -867,8 +887,18 @@ app.get('/api/transactions', async (req, res) => {
   }
 
   await withDatabase(res, async () => {
-    const shardResults = await dbManager.queryAllShards(query, values);
-    res.json(mergeRowsByIdDesc(shardResults, limit));
+    const epoch = await cacheStore.getTxEpoch();
+    const safeBefore = Number.isInteger(beforeId) && beforeId > 0 ? beforeId : 0;
+    const rows = await cacheStore.getOrSet(
+      `ali:tx:all:e${epoch}:ae${archiveEpoch}:l${limit}:b${safeBefore}`,
+      90,
+      async () => {
+        const shardResults = await dbManager.queryAllShards(query, values);
+        return mergeRowsByIdDesc(shardResults, limit);
+      },
+      { memoryOnly: true }
+    );
+    res.json(rows);
   });
 });
 
@@ -924,7 +954,7 @@ app.post('/api/transactions', async (req, res) => {
 
   await withDatabase(res, async () => {
     if (clientId) {
-      const existingByClientId = await dbManager.queryAllShards(
+      const existingByClientId = await dbManager.queryHotShards(
         `SELECT ${transactionSelectFields} FROM transactions WHERE client_id = $1 LIMIT 1`,
         [clientId]
       ).catch(() => []);
@@ -978,16 +1008,25 @@ app.get('/api/transactions/:id', async (req, res) => {
   }
   await withDatabase(res, async () => {
     const epoch = await cacheStore.getTxEpoch();
-    const cacheKey = `ali:tx:item:e${epoch}:${id}`;
+    const cacheKey = `ali:tx:item:e${epoch}:ae${archiveEpoch}:${id}`;
     const cached = await cacheStore.get(cacheKey);
     if (cached) return res.json(cached);
 
-    const shardResults = await dbManager.queryAllShards(`
+    // Check hot Neon shards first so recent receipt lookups never touch Aiven
+    const hotResults = await dbManager.queryHotShards(`
       SELECT ${transactionSelectFields}
       FROM transactions
       WHERE id = $1
     `, [id]);
-    const foundRow = shardResults.flatMap(({ result }) => result.rows)[0];
+    let foundRow = hotResults.flatMap(({ result }) => result.rows)[0];
+    if (!foundRow && dbManager.archiveEntries.length > 0) {
+      const archiveResults = await dbManager.queryArchiveShards(`
+        SELECT ${transactionSelectFields}
+        FROM transactions
+        WHERE id = $1
+      `, [id]);
+      foundRow = archiveResults.flatMap(({ result }) => result.rows)[0];
+    }
     if (!foundRow) return res.status(404).json({ error: 'Transaction not found.' });
     await cacheStore.set(cacheKey, foundRow, 120);
     res.json(foundRow);
@@ -1038,8 +1077,9 @@ app.put('/api/transactions/:id', async (req, res) => {
     const result = await dbManager.updateTransactionAcrossShards(id, query, values);
     if (result.rowCount === 0) return res.status(404).json({ error: 'Transaction not found.' });
     const transaction = result.rows[0];
+    if (result.touchedArchive) markArchiveMutated();
     const nextEpoch = await cacheStore.bumpTxEpoch();
-    await cacheStore.set(`ali:tx:item:e${nextEpoch}:${transaction.id}`, transaction, 120);
+    await cacheStore.set(`ali:tx:item:e${nextEpoch}:ae${archiveEpoch}:${transaction.id}`, transaction, 120);
     // Broadcast the committed PostgreSQL row and updated inventory together.
     const noteInventory = await getCashNoteInventorySnapshot();
     publishTransactionEvent('update', { transaction: transactionForRealtime(transaction), noteInventory });
@@ -1056,9 +1096,11 @@ app.delete('/api/transactions/:id', async (req, res) => {
     const result = await dbManager.deleteTransactionAcrossShards(id);
     if (result.rowCount === 0) return res.status(404).json({ error: 'Transaction not found.' });
 
+    const prevArchiveEpoch = archiveEpoch;
+    if (result.touchedArchive) markArchiveMutated();
     const epoch = await cacheStore.getTxEpoch();
     await cacheStore.bumpTxEpoch();
-    await cacheStore.del(`ali:tx:item:e${epoch}:${id}`);
+    await cacheStore.del(`ali:tx:item:e${epoch}:ae${prevArchiveEpoch}:${id}`);
     // Broadcast confirmed deletion together with updated inventory.
     const noteInventory = await getCashNoteInventorySnapshot();
     publishTransactionEvent('delete', { ids: [String(id)], noteInventory });
@@ -1315,13 +1357,17 @@ async function runSafeArchive(options = {}) {
   try {
     const maxArchiveSizeMb = Math.max(0, Number.parseFloat(process.env.ARCHIVE_MAX_SIZE_MB || '850') || 850);
     const keepMonths = Math.max(1, Number.parseInt(process.env.ARCHIVE_KEEP_MONTHS || '2', 10) || 2);
-    return await archiveTransactionsToAiven({
+    const res = await archiveTransactionsToAiven({
       dbManager,
       keepMonths,
       maxArchiveSizeMb,
       cacheStore,
       ...options,
     });
+    if (res?.archivedCount > 0 && !res?.dryRun) {
+      markArchiveMutated();
+    }
+    return res;
   } finally {
     archiveInProgress = false;
   }

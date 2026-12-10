@@ -37,7 +37,7 @@ function parseDatabaseUrls(primaryUrl, rawBackupUrls = '', rawOverflowUrls = '',
   return { primary, backups, overflows, archives };
 }
 
-function buildPgPool(connectionString, { poolMax = 10, aivenCa = '', PoolClass = DefaultPool } = {}) {
+function buildPgPool(connectionString, { poolMax = 10, idleTimeoutMillis = 20_000, aivenCa = '', PoolClass = DefaultPool } = {}) {
   const parsed = new URL(connectionString);
   parsed.searchParams.delete('sslmode');
   return new PoolClass({
@@ -46,7 +46,7 @@ function buildPgPool(connectionString, { poolMax = 10, aivenCa = '', PoolClass =
       ? { ca: [...tls.rootCertificates, aivenCa], rejectUnauthorized: true }
       : { rejectUnauthorized: false },
     max: poolMax,
-    idleTimeoutMillis: 20_000,
+    idleTimeoutMillis,
     connectionTimeoutMillis: 15_000,
     keepAlive: true,
     keepAliveInitialDelayMillis: 10_000,
@@ -142,7 +142,8 @@ function createMultiDbManager({
   ];
 
   const archiveEntries = (archivePoolsOverride || archives.map((url, idx) => {
-    const p = buildPgPool(url, { poolMax: Math.max(2, Math.min(poolMax, 6)), aivenCa, PoolClass });
+    // Keep archive pool very small and short-lived to save RAM on 1 GB hobby instances (e.g. Aiven)
+    const p = buildPgPool(url, { poolMax: 2, idleTimeoutMillis: 10_000, aivenCa, PoolClass });
     p.on?.('error', (err) => console.warn(`[archive-${idx + 1}] PostgreSQL pool warning:`, err?.message || err));
     return { label: `archive-${idx + 1}`, host: sanitizeDbHost(url), pool: p };
   })).map((entry, idx) => makeEntry(entry.label || `archive-${idx + 1}`, entry.host || `archive-${idx + 1}`, entry.pool));
@@ -399,7 +400,9 @@ function createMultiDbManager({
 
   async function refreshEntryDateBounds(entry) {
     const now = Date.now();
-    if (now - entry.boundsCheckedAt < sizeCheckIntervalMs && entry.txCount !== null) {
+    const isArchive = archiveEntries.includes(entry);
+    const boundsTtlMs = isArchive ? Math.max(sizeCheckIntervalMs, 15 * 60_000) : sizeCheckIntervalMs;
+    if (now - entry.boundsCheckedAt < boundsTtlMs && entry.txCount !== null) {
       return entry;
     }
     try {
@@ -442,6 +445,19 @@ function createMultiDbManager({
     if (strict && firstError) throw firstError;
     if (successes.length === 0 && firstError) throw firstError;
     return successes;
+  }
+
+  async function queryHotShards(sql, params = []) {
+    if (shardEntries.length === 1) {
+      const result = await queryRead(sql, params);
+      return [{ shard: shardEntries[0], result }];
+    }
+    return queryEntries(shardEntries, sql, params, { strict: true });
+  }
+
+  async function queryArchiveShards(sql, params = []) {
+    if (archiveEntries.length === 0) return [];
+    return queryEntries(archiveEntries, sql, params, { strict: true });
   }
 
   async function queryAllShards(sql, params = []) {
@@ -504,11 +520,13 @@ function createMultiDbManager({
     const candidates = [...shardEntries.slice().reverse(), ...archiveEntries];
     let matchedRes = null;
     let unavailableErr = null;
+    let touchedArchive = false;
     for (const entry of candidates) {
       try {
         const res = await entry.pool.query(sql, values);
         if (res.rowCount > 0) {
           invalidateDateBoundsCache();
+          if (archiveEntries.includes(entry)) touchedArchive = true;
           if (!matchedRes) {
             matchedRes = res;
             scheduleMirror(`upsert-tx-${txId}`, () => mirrorTransactionUpsert(res.rows[0]));
@@ -519,15 +537,16 @@ function createMultiDbManager({
         unavailableErr = unavailableErr || err;
       }
     }
-    if (matchedRes) return matchedRes;
+    if (matchedRes) return { ...matchedRes, touchedArchive };
     if (unavailableErr) throw unavailableErr;
-    return { rowCount: 0, rows: [] };
+    return { rowCount: 0, rows: [], touchedArchive: false };
   }
 
   async function deleteTransactionAcrossShards(txId) {
     const id = Number(txId);
     let totalDeleted = 0;
     let unavailableErr = null;
+    let touchedArchive = false;
     const candidates = [...shardEntries.slice().reverse(), ...archiveEntries];
     for (const entry of candidates) {
       try {
@@ -535,6 +554,7 @@ function createMultiDbManager({
         if (res.rowCount > 0) {
           totalDeleted += res.rowCount;
           invalidateDateBoundsCache();
+          if (archiveEntries.includes(entry)) touchedArchive = true;
           scheduleMirror(`delete-tx-${id}`, () => mirrorTransactionDelete(id));
         }
       } catch (err) {
@@ -543,7 +563,7 @@ function createMultiDbManager({
       }
     }
     if (totalDeleted === 0 && unavailableErr) throw unavailableErr;
-    return { rowCount: totalDeleted };
+    return { rowCount: totalDeleted, touchedArchive };
   }
 
   async function mirrorToEntries(entries, taskName, runner) {
@@ -780,6 +800,8 @@ function createMultiDbManager({
     getWritableShard,
     executeShardWrite,
     queryRead,
+    queryHotShards,
+    queryArchiveShards,
     queryAllShards,
     queryShardsForDateRange,
     queryRecentSmart,

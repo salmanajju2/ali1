@@ -272,6 +272,18 @@ test('queryShardsForDateRange routes old dates to Aiven archive and current date
   assert.equal(spanRes.length, 2);
   assert.equal(neonQueries, 2);
   assert.equal(aivenQueries, 2);
+
+  // queryHotShards -> ONLY Neon is queried, Aiven stays completely untouched.
+  const hotRes = await manager.queryHotShards('SELECT id FROM transactions');
+  assert.equal(hotRes.length, 1);
+  assert.equal(neonQueries, 3);
+  assert.equal(aivenQueries, 2);
+
+  // queryArchiveShards -> ONLY Aiven is queried, Neon stays untouched.
+  const archRes = await manager.queryArchiveShards('SELECT id FROM transactions');
+  assert.equal(archRes.length, 1);
+  assert.equal(neonQueries, 3);
+  assert.equal(aivenQueries, 3);
 });
 
 test('archiveTransactionsToAiven verifies counts & sums before deleting from Neon with change_log trigger disabled', async () => {

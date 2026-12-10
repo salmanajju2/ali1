@@ -7,17 +7,32 @@ async function isDatabaseReadOnly(pool) {
   }
 }
 
+const CURRENT_SCHEMA_VERSION = 'v3';
+
 async function ensureDatabaseSchema(pool, options = {}) {
   const label = options.label || 'primary';
   const existingTables = await pool.query(`
     SELECT
       to_regclass('public.transactions') AS transactions_table,
-      to_regclass('public.app_users') AS app_users_table
+      to_regclass('public.app_users') AS app_users_table,
+      to_regclass('public.app_settings') AS app_settings_table
   `);
   const hasCoreTables = Boolean(existingTables.rows[0]?.transactions_table && existingTables.rows[0]?.app_users_table);
   if (hasCoreTables && (await isDatabaseReadOnly(pool))) {
     console.warn(`[${label}] PostgreSQL is in read-only mode; skipping startup DDL/seed writes so read endpoints remain available.`);
     return;
+  }
+
+  const forceSchema = process.env.FORCE_SCHEMA_SYNC === 'true' || process.env.FORCE_REBUILD_INVENTORY === 'true';
+  if (hasCoreTables && existingTables.rows[0]?.app_settings_table && !forceSchema) {
+    try {
+      const verRes = await pool.query(`SELECT value FROM app_settings WHERE key = 'schema_version' LIMIT 1`);
+      if (verRes.rows[0]?.value === CURRENT_SCHEMA_VERSION) {
+        return;
+      }
+    } catch {
+      // Proceed with schema ensure below
+    }
   }
 
   await pool.query(`
@@ -406,6 +421,12 @@ async function ensureDatabaseSchema(pool, options = {}) {
   await seedSetting('locations', defaultLocations);
   await seedSetting('custom_banks', defaultCustomBanks);
   await seedSetting('udhar_people', defaultUdharPeople);
+  await pool.query(
+    `INSERT INTO app_settings (key, value, updated_at)
+     VALUES ('schema_version', $1::jsonb, CURRENT_TIMESTAMP)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP`,
+    [JSON.stringify(CURRENT_SCHEMA_VERSION)]
+  );
 }
 
 module.exports = {
