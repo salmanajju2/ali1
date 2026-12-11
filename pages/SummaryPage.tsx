@@ -52,7 +52,7 @@ const SummaryPage: React.FC = () => {
       const targetLoc = (activeLocation || '').trim().toUpperCase();
       serverOverview.companySummaries.forEach(row => {
         if (row.location !== targetLoc) return;
-        const compUpper = row.companyName.toUpperCase();
+        const compUpper = (row.companyName || '').toUpperCase();
         if (compUpper.includes('INTERNAL TRANSFER') || compUpper.includes('COMMISSION')) return;
         const key = `${row.companyName} ${activeLocation}`;
         acc[key] = { ...row, displayName: key };
@@ -147,7 +147,7 @@ const SummaryPage: React.FC = () => {
     transactions.forEach(tx => {
       const idStr = String(tx.id);
       if (tx.isSynced || (!idStr.startsWith('temp_') && !idStr.startsWith('recovered_'))) return;
-      if (!tx.company || tx.company === 'NA') return;
+      if (typeof tx.company !== 'string' || !tx.company || tx.company === 'NA') return;
       const upperComp = tx.company.toUpperCase();
       if (upperComp.includes('INTERNAL TRANSFER') || upperComp.includes('COMMISSION')) return;
       if (tx.type === 'credit') base.credit += tx.amount;

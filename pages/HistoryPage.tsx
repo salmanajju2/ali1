@@ -400,7 +400,7 @@ const HistoryPage: React.FC = () => {
       mainHistoryTransactions.forEach(tx => {
         const idStr = String(tx.id);
         if (tx.isSynced || (!idStr.startsWith('temp_') && !idStr.startsWith('recovered_'))) return;
-        if (filterLocation !== 'all' && tx.location.toUpperCase() !== filterLocation.toUpperCase()) return;
+        if (filterLocation !== 'all' && (tx.location || 'NA').toUpperCase() !== filterLocation.toUpperCase()) return;
         if (tx.type === 'credit') totalCredit += tx.amount;
         else totalDebit += tx.amount;
       });
