@@ -62,6 +62,29 @@ const SingleBankHistoryPage: React.FC = () => {
     return true;
   }, [bankName, banksForThisAccount]);
 
+  const serverBankSummary = useMemo(() => {
+    if (!serverOverview) return null;
+    if (bankName === 'ALI ENTERPRISES' && serverOverview.aliMasterStats) {
+      return serverOverview.aliMasterStats;
+    }
+    if (bankName === 'FINO' && serverOverview.finoMasterStats) {
+      return serverOverview.finoMasterStats;
+    }
+    const aggregated = { totalIn: 0, totalOut: 0, netBalance: 0, txCount: 0, lastTxDate: '' };
+    let matched = false;
+    banksForThisAccount.forEach(b => {
+      const stat = serverOverview.bankStats?.[b.toUpperCase()];
+      if (stat) {
+        matched = true;
+        aggregated.totalIn += Number(stat.totalIn) || 0;
+        aggregated.totalOut += Number(stat.totalOut) || 0;
+        aggregated.netBalance += Number(stat.netBalance) || 0;
+        aggregated.txCount += Number(stat.txCount) || 0;
+      }
+    });
+    return matched ? aggregated : null;
+  }, [serverOverview, bankName, banksForThisAccount]);
+
   const accountTransactionsWithBalance = useMemo(() => {
     const chronological = transactions
       .filter(matchesAccountStatement)
@@ -72,13 +95,24 @@ const SingleBankHistoryPage: React.FC = () => {
       });
 
     let runningBalance = 0;
+    if (serverBankSummary) {
+      const syncedLoadedNet = chronological.reduce((sum, tx) => {
+        const idStr = String(tx.id);
+        if (!tx.isSynced && (idStr.startsWith('temp_') || idStr.startsWith('recovered_'))) {
+          return sum;
+        }
+        return sum + (isBankCredit(tx) ? tx.amount : -tx.amount);
+      }, 0);
+      runningBalance = (Number(serverBankSummary.netBalance) || 0) - syncedLoadedNet;
+    }
+
     const withBalance = chronological.map(tx => {
       runningBalance += isBankCredit(tx) ? tx.amount : -tx.amount;
       return { ...tx, closingBalance: runningBalance };
     });
 
     return withBalance.reverse();
-  }, [transactions, matchesAccountStatement, isBankCredit]);
+  }, [transactions, matchesAccountStatement, isBankCredit, serverBankSummary]);
 
   const bankTransactions = useMemo(() => {
     const startBoundary = startDate ? new Date(`${startDate}T00:00:00`) : null;
@@ -137,29 +171,6 @@ const SingleBankHistoryPage: React.FC = () => {
       return true;
     }).reduce((sum, tx) => sum + (isBankCredit(tx) ? tx.amount : -tx.amount), 0);
   }, [matchesAccountStatement, isBankCredit]);
-
-  const serverBankSummary = useMemo(() => {
-    if (!serverOverview) return null;
-    if (bankName === 'ALI ENTERPRISES' && serverOverview.aliMasterStats) {
-      return serverOverview.aliMasterStats;
-    }
-    if (bankName === 'FINO' && serverOverview.finoMasterStats) {
-      return serverOverview.finoMasterStats;
-    }
-    const aggregated = { totalIn: 0, totalOut: 0, netBalance: 0, txCount: 0, lastTxDate: '' };
-    let matched = false;
-    banksForThisAccount.forEach(b => {
-      const stat = serverOverview.bankStats?.[b.toUpperCase()];
-      if (stat) {
-        matched = true;
-        aggregated.totalIn += Number(stat.totalIn) || 0;
-        aggregated.totalOut += Number(stat.totalOut) || 0;
-        aggregated.netBalance += Number(stat.netBalance) || 0;
-        aggregated.txCount += Number(stat.txCount) || 0;
-      }
-    });
-    return matched ? aggregated : null;
-  }, [serverOverview, bankName, banksForThisAccount]);
 
   const useServerBankTotals =
     Boolean(serverBankSummary) &&

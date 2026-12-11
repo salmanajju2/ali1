@@ -245,6 +245,29 @@ const CompanyHistoryPage: React.FC = () => {
     }
     const sortedTxs = filtered.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
     let currentBalance = 0;
+    if (decodedCompanyName !== 'NA' && serverOverview?.companySummaries) {
+      const upperName = decodedCompanyName.trim().toUpperCase();
+      const normalizedTarget = upperName === 'XPREES BEES' ? 'MEESHO' : upperName;
+      const upperLoc = locationFilter ? locationFilter.trim().toUpperCase() : null;
+      let serverNet = 0;
+      let foundServerRow = false;
+      serverOverview.companySummaries.forEach(row => {
+        if (row.companyName !== normalizedTarget) return;
+        if (upperLoc && row.location !== upperLoc) return;
+        foundServerRow = true;
+        serverNet += Number(row.netBalance) || 0;
+      });
+      if (foundServerRow) {
+        const syncedLoadedNet = sortedTxs.reduce((sum, tx) => {
+          const idStr = String(tx.id);
+          if (!tx.isSynced && (idStr.startsWith('temp_') || idStr.startsWith('recovered_'))) {
+            return sum;
+          }
+          return sum + (tx.type === 'credit' ? tx.amount : -tx.amount);
+        }, 0);
+        currentBalance = serverNet - syncedLoadedNet;
+      }
+    }
     const txsWithBalance = [];
     for (let i = 0; i < sortedTxs.length; i++) {
       const tx = sortedTxs[i];
@@ -252,7 +275,7 @@ const CompanyHistoryPage: React.FC = () => {
       txsWithBalance.unshift({ ...tx, closingBalance: currentBalance });
     }
     return txsWithBalance;
-  }, [transactions, decodedCompanyName, locationFilter, user]);
+  }, [transactions, decodedCompanyName, locationFilter, user, serverOverview]);
 
   const companyLocation = companyTransactions.length > 0 ? companyTransactions[0].location : '';
 

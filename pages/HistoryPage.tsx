@@ -237,6 +237,16 @@ const HistoryPage: React.FC = () => {
     }).sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
     let currentBalance = 0;
+    if (serverOverview?.historyCashTotals?.total) {
+      const syncedLoadedNet = validTxs.reduce((sum, tx) => {
+        const idStr = String(tx.id);
+        if (!tx.isSynced && (idStr.startsWith('temp_') || idStr.startsWith('recovered_'))) {
+          return sum;
+        }
+        return sum + (tx.type === 'credit' ? tx.amount : -tx.amount);
+      }, 0);
+      currentBalance = (Number(serverOverview.historyCashTotals.total.netBalance) || 0) - syncedLoadedNet;
+    }
     const txsWithBalance = [];
     for (let i = 0; i < validTxs.length; i++) {
       const tx = validTxs[i];
@@ -244,7 +254,7 @@ const HistoryPage: React.FC = () => {
       txsWithBalance.unshift({ ...tx, closingBalance: currentBalance });
     }
     return txsWithBalance;
-  }, [transactions, user]);
+  }, [transactions, user, serverOverview]);
 
   const recorderNames = useMemo(() => {
     const names = new Set<string>();

@@ -97,10 +97,10 @@ const SummaryPage: React.FC = () => {
         return comp.includes(s) || person.includes(s) || amt.includes(s) || pm.includes(s) || type.includes(s) || dateFormatted.includes(s) || dateIso.includes(s);
       })
       .forEach(tx => {
-        let compName = tx.company!;
+        let compName = (tx.company || '').trim().toUpperCase();
         if (compName === 'XPREES BEES') compName = 'MEESHO';
 
-        const key = `${compName} ${tx.location}`;
+        const key = `${compName} ${activeLocation}`;
         if (!acc[key]) acc[key] = {
           displayName: key, companyName: compName,
           totalCredit: 0, totalDebit: 0,
