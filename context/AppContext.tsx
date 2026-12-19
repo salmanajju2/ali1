@@ -1597,7 +1597,9 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
     let fallbackPollTimer: number | undefined;
     const scheduleFallbackPoll = () => {
       const socketHealthy = realtimeSync.isSocketConnected();
-      const delay = socketHealthy ? 45000 : 15000;
+      // Keep idle polling well above Neon's 5-minute auto-suspend threshold while
+      // relying on Socket.IO pushes for instant real-time updates.
+      const delay = socketHealthy ? 900000 : 60000;
       fallbackPollTimer = window.setTimeout(() => {
         const appIsVisible = typeof document === 'undefined' || !document.hidden;
         const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
@@ -1611,7 +1613,7 @@ export const AppProvider: React.FC<AppProviderProps> = ({ children }) => {
 
     const handleVisibilityChange = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
-        if (Date.now() - lastFetchTimeRef.current >= 5000) {
+        if (Date.now() - lastFetchTimeRef.current >= 30000) {
           void refreshAllFromAiven(true);
         }
       }

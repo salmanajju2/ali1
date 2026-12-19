@@ -469,7 +469,7 @@ const SingleBankHistoryPage: React.FC = () => {
                   </div>
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mb-1">
-                      <p className="text-[14px] sm:text-[16px] font-black uppercase tracking-tight truncate leading-none" style={{ color: '#1E1B4B' }}>{tx.person || 'N/A'}</p>
+                      <p className="text-[12px] sm:text-[16px] font-black uppercase tracking-tight truncate leading-none" style={{ color: '#1E1B4B' }}>{tx.person || 'N/A'}</p>
                       <span className="text-[8px] sm:text-[9px] font-black px-1.5 py-0.5 rounded uppercase tracking-widest whitespace-nowrap" style={{ background: '#F5F7FF', color: '#6B7280', border: '1px solid #E0E7FF' }}>{tx.paymentMethod === 'cash' ? 'Bank Deposit' : 'UPI'}</span>
                       {bankName === 'ALI ENTERPRISES' && tx.bank && tx.bank !== 'ALI ENTERPRISES' && (
                         <span className="text-[8px] sm:text-[9px] font-black px-1.5 py-0.5 bg-indigo-100 text-indigo-600 rounded uppercase tracking-widest whitespace-nowrap">{tx.bank}</span>

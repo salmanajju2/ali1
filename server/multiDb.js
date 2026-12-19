@@ -95,6 +95,7 @@ function createMultiDbManager({
   archiveUrls = '',
   maxShardSizeMb = 420,
   sizeCheckIntervalMs = 60_000,
+  healthCacheTtlMs = 600_000,
   poolMax = 10,
   aivenCa = '',
   PoolClass = DefaultPool,
@@ -741,7 +742,11 @@ function createMultiDbManager({
     }
   }
 
-  async function getHealthReport() {
+  let cachedHealthReport = null;
+  let cachedHealthExpiresAt = 0;
+  let inFlightHealthReport = null;
+
+  async function computeHealthReport() {
     const shardStatuses = await Promise.all(
       shardEntries.map((entry, idx) => inspectPoolHealth(entry, idx === activeWriteShardIndex, true))
     );
@@ -779,6 +784,33 @@ function createMultiDbManager({
       archives: archiveStatuses,
       backups: backupStatuses,
     };
+  }
+
+  async function getHealthReport({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && cachedHealthReport && cachedHealthReport.ok && now < cachedHealthExpiresAt) {
+      return cachedHealthReport;
+    }
+    if (!force && inFlightHealthReport) {
+      return inFlightHealthReport;
+    }
+
+    const promise = computeHealthReport()
+      .then((report) => {
+        if (report.ok && healthCacheTtlMs > 0) {
+          cachedHealthReport = report;
+          cachedHealthExpiresAt = Date.now() + healthCacheTtlMs;
+        }
+        return report;
+      })
+      .finally(() => {
+        if (inFlightHealthReport === promise) {
+          inFlightHealthReport = null;
+        }
+      });
+
+    inFlightHealthReport = promise;
+    return promise;
   }
 
   async function close() {

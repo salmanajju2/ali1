@@ -257,11 +257,17 @@ async function withDatabase(res, action) {
   }
 }
 
-// 3. API Health check endpoint
-app.get('/api/health', async (_req, res) => {
+// 3. Lightweight liveness probe (zero DB queries so Render probes never wake Neon compute)
+app.get('/api/ping', (_req, res) => {
+  res.json({ ok: true });
+});
+
+// Deep database health check endpoint (cached 10m in dbManager unless ?fresh=1)
+app.get('/api/health', async (req, res) => {
   try {
+    const force = req.query.fresh === '1' || req.query.fresh === 'true';
     await dbManager.ensureAnySchemaReady();
-    const report = await dbManager.getHealthReport();
+    const report = await dbManager.getHealthReport({ force });
     return res.status(report.ok ? 200 : 503).json({
       ...report,
       cache: cacheStore.getStatus(),
@@ -631,7 +637,7 @@ async function getCashNoteInventorySnapshot() {
     FROM cash_note_inventory
     ORDER BY denomination DESC
   `;
-  const hotSnapPromise = cacheStore.getOrSet(`ali:inv:hot:global:e${epoch}`, 120, async () => {
+  const hotSnapPromise = cacheStore.getOrSet(`ali:inv:hot:global:e${epoch}`, 1800, async () => {
     const res = await dbManager.queryHotShards(hotSql);
     return sumInventorySnapshots(res);
   });
@@ -683,7 +689,7 @@ async function getUserCashNoteInventorySnapshot(identityValues) {
     GROUP BY denominations.denomination
     ORDER BY denominations.denomination DESC
   `;
-  const hotSnapPromise = cacheStore.getOrSet(`ali:inv:hot:user:e${epoch}:${keysHash}`, 120, async () => {
+  const hotSnapPromise = cacheStore.getOrSet(`ali:inv:hot:user:e${epoch}:${keysHash}`, 1800, async () => {
     const res = await dbManager.queryHotShards(userInvSql, [ownerKeys]);
     return sumInventorySnapshots(res);
   });
@@ -800,7 +806,7 @@ async function getOverviewSummarySnapshot(authUser) {
     : createHash('sha1').update(ownerKeys.join('|')).digest('hex').slice(0, 16);
   const epoch = await cacheStore.getTxEpoch();
 
-  const hotPromise = cacheStore.getOrSet(`ali:sum:hot:e${epoch}:${scopeHash}`, 120, async () => (
+  const hotPromise = cacheStore.getOrSet(`ali:sum:hot:e${epoch}:${scopeHash}`, 1800, async () => (
     queryOverviewSliceFromShards(dbManager.queryHotShards, isAdmin, ownerKeys)
   ));
 
@@ -890,7 +896,7 @@ app.get('/api/transactions/recent', async (req, res) => {
   const limit = parseTransactionLimit(req.query.limit, 500);
   await withDatabase(res, async () => {
     const epoch = await cacheStore.getTxEpoch();
-    const rows = await cacheStore.getOrSet(`ali:tx:recent:e${epoch}:l${limit}`, 60, async () => {
+    const rows = await cacheStore.getOrSet(`ali:tx:recent:e${epoch}:l${limit}`, 1800, async () => {
       const shardResults = await dbManager.queryRecentSmart(`
         SELECT ${transactionSummaryFields}
         FROM transactions
@@ -913,7 +919,7 @@ app.get('/api/transactions/history', async (req, res) => {
       .filter(([, v]) => v !== undefined && v !== '')
       .sort(([a], [b]) => a.localeCompare(b));
     const queryHash = createHash('sha1').update(JSON.stringify(sortedQueryEntries)).digest('hex').slice(0, 16);
-    const payload = await cacheStore.getOrSet(`ali:tx:history:e${epoch}:${queryHash}`, 45, async () => {
+    const payload = await cacheStore.getOrSet(`ali:tx:history:e${epoch}:${queryHash}`, 1800, async () => {
       const query = buildHistoryQuery(req.query, transactionSummaryFields);
       const shardResults = await dbManager.queryShardsForDateRange(
         req.query.dateFrom,
@@ -943,20 +949,28 @@ app.get('/api/transactions/modified-since', async (req, res) => {
   const safeSince = isNaN(since.getTime()) ? new Date(0) : since;
   const limit = Math.min(parseTransactionLimit(req.query.limit, 200), 1000);
   await withDatabase(res, async () => {
+    const epoch = await cacheStore.getTxEpoch();
     // Only query cold archive DB if an archive edit/delete happened after `since`
     const includeArchive = archiveChangedAt > 0 && archiveChangedAt > safeSince.getTime();
-    const runner = includeArchive ? dbManager.queryAllShards : dbManager.queryHotShards;
-    const shardResults = await runner(`
-      SELECT ${transactionSummaryFields}, updated_at AS "updatedAt"
-      FROM transactions
-      WHERE updated_at > $1
-      ORDER BY updated_at ASC
-      LIMIT $2
-    `, [safeSince, limit]);
-    const combined = shardResults
-      .flatMap(({ result }) => result.rows)
-      .sort((a, b) => new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime())
-      .slice(0, limit);
+    const combined = await cacheStore.getOrSet(
+      `ali:tx:mod:e${epoch}:ae${includeArchive ? archiveEpoch : 0}:s${safeSince.getTime()}:l${limit}`,
+      120,
+      async () => {
+        const runner = includeArchive ? dbManager.queryAllShards : dbManager.queryHotShards;
+        const shardResults = await runner(`
+          SELECT ${transactionSummaryFields}, updated_at AS "updatedAt"
+          FROM transactions
+          WHERE updated_at > $1
+          ORDER BY updated_at ASC
+          LIMIT $2
+        `, [safeSince, limit]);
+        return shardResults
+          .flatMap(({ result }) => result.rows)
+          .sort((a, b) => new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime())
+          .slice(0, limit);
+      },
+      { memoryOnly: true }
+    );
     res.json(combined);
   });
 });
@@ -969,7 +983,7 @@ app.get('/api/transactions/changes', async (req, res) => {
   const limit = Math.min(Math.max(Number.parseInt(String(req.query.limit || '500'), 10) || 500, 1), 1_000);
   await withDatabase(res, async () => {
     const epoch = await cacheStore.getTxEpoch();
-    const payload = await cacheStore.getOrSet(`ali:tx:changes:e${epoch}:a${after}:l${limit}`, 60, async () => {
+    const payload = await cacheStore.getOrSet(`ali:tx:changes:e${epoch}:a${after}:l${limit}`, 1800, async () => {
       // Only active Neon shards participate in live change-cursor polling; archive edits broadcast via Socket.IO & archiveChangedAt.
       const shardResults = await dbManager.queryHotShards(`
         SELECT

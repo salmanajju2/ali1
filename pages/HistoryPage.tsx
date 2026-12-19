@@ -644,52 +644,52 @@ const HistoryPage: React.FC = () => {
           const isSelected = selectedIds.includes(tx.id);
           return (
             <div key={tx.id} className={`card overflow-hidden transition-all duration-300 hover:-translate-y-0.5 ${isSelected ? 'ring-2 ring-indigo-500/50' : ''}`}>
-              <div className="flex items-center p-3 sm:p-5">
-                <div className="flex flex-col items-center mr-3 shrink-0 gap-2">
+              <div className="flex items-center p-2.5 sm:p-5">
+                <div className="flex flex-col items-center mr-2 sm:mr-3 shrink-0 gap-1.5 sm:gap-2">
                   <input
                     type="checkbox"
-                    className="h-5 w-5 rounded border-slate-200 text-indigo-600 focus:ring-indigo-500 transition-colors cursor-pointer"
+                    className="h-4 w-4 sm:h-5 sm:w-5 rounded border-slate-200 text-indigo-600 focus:ring-indigo-500 transition-colors cursor-pointer"
                     checked={isSelected}
                     onChange={() => handleSelect(tx.id)}
                     onClick={(e) => e.stopPropagation()}
                   />
-                  <span className="text-[10px] font-black text-slate-400 tabular-nums lowercase tracking-tighter">
+                  <span className="text-[9px] sm:text-[10px] font-black text-slate-400 tabular-nums lowercase tracking-tighter">
                     #{mainHistoryTransactions.length - mainHistoryTransactions.findIndex(t => t.id === tx.id)}
                   </span>
                 </div>
 
                 <div className="flex-grow min-w-0 cursor-pointer select-none" onClick={() => toggleTransactionDetails(tx.id)}>
-                  <div className="flex items-start justify-between gap-3 overflow-hidden">
+                  <div className="flex items-center justify-between gap-1.5 sm:gap-3 overflow-hidden">
                     <div className="flex-1 min-w-0">
-                      <h3 className="text-[14px] sm:text-[16px] font-black truncate leading-tight tracking-tight" style={{color:'#1E1B4B'}}>
+                      <h3 className="text-[11px] sm:text-[16px] font-black whitespace-nowrap truncate leading-tight tracking-tight" style={{color:'#1E1B4B'}}>
                         {formatPersonName(tx.person)}
                       </h3>
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
-                        <span className="text-[10px] sm:text-xs font-bold tabular-nums whitespace-nowrap shrink-0" style={{color:'#9CA3AF'}}>
+                      <div className="flex items-center gap-x-1.5 sm:gap-x-2 mt-0.5 overflow-hidden">
+                        <span className="text-[8.5px] sm:text-xs font-bold tabular-nums whitespace-nowrap shrink-0" style={{color:'#9CA3AF'}}>
                           {new Date(tx.date).toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' })}
                         </span>
-                        <span className="text-[10px] sm:text-xs font-bold tabular-nums lowercase whitespace-nowrap shrink-0" style={{color:'#9CA3AF'}}>
+                        <span className="text-[8.5px] sm:text-xs font-bold tabular-nums lowercase whitespace-nowrap shrink-0" style={{color:'#9CA3AF'}}>
                           {new Date(tx.date).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true })}
                         </span>
                       </div>
                     </div>
 
-                    <div className="flex flex-col items-end shrink-0 ml-2">
-                      <div className="flex items-center gap-2">
+                    <div className="flex flex-col items-end shrink-0 ml-1 sm:ml-2">
+                      <div className="flex items-center gap-1.5 sm:gap-2">
                         {tx.bank && BANK_LOGOS[tx.bank] && (
-                          <div className="flex flex-col items-center shrink-0 p-1 bg-slate-50/80 rounded-xl border border-slate-100 shadow-sm">
-                            <img src={BANK_LOGOS[tx.bank]} alt={tx.bank} className="h-5 w-5 sm:h-7 sm:w-7 object-contain drop-shadow-sm" />
-                            <span className="text-[6px] sm:text-[8px] font-black text-slate-500 uppercase tracking-widest mt-1">{tx.bank}</span>
+                          <div className="flex flex-col items-center shrink-0 p-0.5 sm:p-1 bg-slate-50/80 rounded-lg sm:rounded-xl border border-slate-100 shadow-sm">
+                            <img src={BANK_LOGOS[tx.bank]} alt={tx.bank} className="h-4 w-4 sm:h-7 sm:w-7 object-contain drop-shadow-sm" />
+                            <span className="text-[5.5px] sm:text-[8px] font-black text-slate-500 uppercase tracking-wider sm:tracking-widest mt-0.5 sm:mt-1 leading-none">{tx.bank}</span>
                           </div>
                         )}
                         <div className="text-right shrink-0">
-                          <div className={`text-[15px] sm:text-xl font-black tabular-nums tracking-tighter leading-none ${tx.type === 'credit' ? 'text-emerald-600' : 'text-rose-600'}`}>
+                          <div className={`text-[13px] sm:text-xl font-black tabular-nums tracking-tighter leading-none whitespace-nowrap ${tx.type === 'credit' ? 'text-emerald-600' : 'text-rose-600'}`}>
                             {tx.type === 'credit' ? '+' : '-'}₹{tx.amount.toLocaleString('en-IN')}
                           </div>
                           <div className="flex flex-col items-end mt-1">
-                            <span className="text-[9px] sm:text-[10px] font-black text-slate-400 uppercase tracking-widest mb-0.5">{tx.type === 'debit' ? 'CASH' : (tx.paymentMethod === 'upi' ? 'UPI' : 'CASH')}</span>
+                            <span className="text-[8px] sm:text-[10px] font-black text-slate-400 uppercase tracking-widest mb-0.5">{tx.type === 'debit' ? 'CASH' : (tx.paymentMethod === 'upi' ? 'UPI' : 'CASH')}</span>
                             {(tx as any).closingBalance !== undefined && (
-                              <span className="text-[10px] sm:text-[11px] font-bold text-slate-500 bg-slate-50 px-1.5 rounded uppercase tabular-nums tracking-wider leading-none mt-0.5">
+                              <span className="text-[8.5px] sm:text-[11px] font-bold text-slate-500 bg-slate-50 px-1 sm:px-1.5 rounded uppercase tabular-nums tracking-tight sm:tracking-wider leading-none mt-0.5 whitespace-nowrap">
                                 Bal ₹{(tx as any).closingBalance.toLocaleString('en-IN')}
                               </span>
                             )}
@@ -700,20 +700,20 @@ const HistoryPage: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="flex flex-col items-center gap-2 ml-3 shrink-0">
+                <div className="flex flex-col items-center gap-1.5 sm:gap-2 ml-1.5 sm:ml-3 shrink-0">
                   <div className="flex items-center gap-1">
                     <button
                       onClick={(e) => { e.stopPropagation(); handleDeleteSingle(tx.id); }}
-                      className="p-1.5 text-gray-300 hover:text-red-500 active:bg-red-50 dark:active:bg-red-900/20 rounded-xl transition-all"
+                      className="p-1 sm:p-1.5 text-gray-300 hover:text-red-500 active:bg-red-50 dark:active:bg-red-900/20 rounded-xl transition-all"
                     >
-                      <TrashIcon className="h-5 w-5" />
+                      <TrashIcon className="h-4 w-4 sm:h-5 sm:w-5" />
                     </button>
                   </div>
                   <button
                     onClick={(e) => { e.stopPropagation(); toggleTransactionDetails(tx.id); }}
-                    className="p-1 px-1.5 text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-all"
+                    className="p-0.5 px-1 sm:p-1 sm:px-1.5 text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg transition-all"
                   >
-                    {isExpanded ? <ChevronDownIcon className="h-5 w-5" /> : <ChevronRightIcon className="h-5 w-5" />}
+                    {isExpanded ? <ChevronDownIcon className="h-4 w-4 sm:h-5 sm:w-5" /> : <ChevronRightIcon className="h-4 w-4 sm:h-5 sm:w-5" />}
                   </button>
                 </div>
               </div>

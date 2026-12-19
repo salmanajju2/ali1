@@ -372,7 +372,7 @@ const SummaryPage: React.FC = () => {
               {/* top row */}
               <div className="flex items-start justify-between gap-3 mb-4">
                 <div className="flex-1 min-w-0">
-                  <p className="text-[15px] font-black uppercase tracking-tight truncate leading-tight" style={{color:'#1E1B4B'}}>
+                  <p className="text-[13px] sm:text-[15px] font-black uppercase tracking-tight truncate leading-tight" style={{color:'#1E1B4B'}}>
                     {s.companyName}
                   </p>
                   <p className="text-[10px] font-bold mt-1 uppercase tracking-widest" style={{color:'#9CA3AF'}}>
@@ -423,7 +423,7 @@ const SummaryPage: React.FC = () => {
             >
               <div className="flex justify-between items-center gap-3">
                 <div className="flex-1 min-w-0">
-                   <p className="font-black text-[14px] tracking-tight truncate leading-tight" style={{color:'#1E1B4B'}}>{typeof tx.person === 'string' && tx.person ? tx.person.toUpperCase() : 'UNKNOWN CUSTOMER'}</p>
+                   <p className="font-black text-[12px] sm:text-[14px] tracking-tight truncate leading-tight" style={{color:'#1E1B4B'}}>{typeof tx.person === 'string' && tx.person ? tx.person.toUpperCase() : 'UNKNOWN CUSTOMER'}</p>
                    <p className="text-[9px] font-bold mt-0.5 truncate uppercase tracking-widest" style={{color:'#9CA3AF'}}>{tx.company} · {new Date(tx.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}</p>
                 </div>
                 <div className="text-right flex-shrink-0">

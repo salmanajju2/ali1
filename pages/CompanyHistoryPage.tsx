@@ -118,7 +118,7 @@ const TransactionItem: React.FC<{ // @ts-ignore
               <MinusCircleIcon className="h-6 w-6 text-rose-500 flex-shrink-0 drop-shadow-sm" />
             )}
             <div className="min-w-0">
-              <p className="font-black text-[14px] tracking-tight truncate leading-tight" style={{ color: '#1E1B4B' }}>{formatPersonName(person)}</p>
+              <p className="font-black text-[12px] tracking-tight truncate leading-tight" style={{ color: '#1E1B4B' }}>{formatPersonName(person)}</p>
               <p className="text-[9px] font-bold mt-0.5 text-slate-400 truncate uppercase tracking-widest">{formattedDate}</p>
             </div>
           </div>

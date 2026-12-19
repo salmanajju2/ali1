@@ -264,7 +264,7 @@ function createFirebaseAuthService({
     const syncPromise = (async () => {
       try {
         const userRow = await syncFirebaseUserInDb(uid, email, displayName);
-        await cacheStore.set(authCacheKey, userRow, 60);
+        await cacheStore.set(authCacheKey, userRow, 900);
         return userRow;
       } finally {
         inFlightUserSync.delete(inFlightKey);
