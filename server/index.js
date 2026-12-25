@@ -1073,7 +1073,7 @@ app.get('/api/transactions', async (req, res) => {
     const safeBefore = Number.isInteger(beforeId) && beforeId > 0 ? beforeId : 0;
     const rows = await cacheStore.getOrSet(
       `ali:tx:all:e${epoch}:ae${archiveEpoch}:l${limit}:b${safeBefore}`,
-      90,
+      1800,
       async () => {
         const shardResults = await dbManager.queryAllShards(query, values);
         return mergeRowsByIdDesc(shardResults, limit);
@@ -1174,7 +1174,7 @@ app.post('/api/transactions', async (req, res) => {
     });
     dbManager.scheduleMirror(`upsert-tx-${transaction.id}`, () => dbManager.mirrorTransactionUpsert(transaction));
     const nextEpoch = await cacheStore.bumpTxEpoch();
-    await cacheStore.set(`ali:tx:item:e${nextEpoch}:${transaction.id}`, transaction, 120);
+    await cacheStore.set(`ali:tx:item:e${nextEpoch}:ae${archiveEpoch}:${transaction.id}`, transaction, 300, { memoryOnly: true });
     // The REST mutation is authoritative. Fetch latest note inventory and broadcast immediately.
     const noteInventory = await getCashNoteInventorySnapshot();
     publishTransactionEvent('add', { transaction: transactionForRealtime(transaction), noteInventory });
@@ -1191,7 +1191,7 @@ app.get('/api/transactions/:id', async (req, res) => {
   await withDatabase(res, async () => {
     const epoch = await cacheStore.getTxEpoch();
     const cacheKey = `ali:tx:item:e${epoch}:ae${archiveEpoch}:${id}`;
-    const cached = await cacheStore.get(cacheKey);
+    const cached = await cacheStore.get(cacheKey, { memoryOnly: true });
     if (cached) return res.json(cached);
 
     // Check hot Neon shards first so recent receipt lookups never touch Aiven
@@ -1210,7 +1210,7 @@ app.get('/api/transactions/:id', async (req, res) => {
       foundRow = archiveResults.flatMap(({ result }) => result.rows)[0];
     }
     if (!foundRow) return res.status(404).json({ error: 'Transaction not found.' });
-    await cacheStore.set(cacheKey, foundRow, 120);
+    await cacheStore.set(cacheKey, foundRow, 300, { memoryOnly: true });
     res.json(foundRow);
   });
 });
@@ -1261,7 +1261,7 @@ app.put('/api/transactions/:id', async (req, res) => {
     const transaction = result.rows[0];
     if (result.touchedArchive) markArchiveMutated();
     const nextEpoch = await cacheStore.bumpTxEpoch();
-    await cacheStore.set(`ali:tx:item:e${nextEpoch}:ae${archiveEpoch}:${transaction.id}`, transaction, 120);
+    await cacheStore.set(`ali:tx:item:e${nextEpoch}:ae${archiveEpoch}:${transaction.id}`, transaction, 300, { memoryOnly: true });
     // Broadcast the committed PostgreSQL row and updated inventory together.
     const noteInventory = await getCashNoteInventorySnapshot();
     publishTransactionEvent('update', { transaction: transactionForRealtime(transaction), noteInventory });
@@ -1282,7 +1282,7 @@ app.delete('/api/transactions/:id', async (req, res) => {
     if (result.touchedArchive) markArchiveMutated();
     const epoch = await cacheStore.getTxEpoch();
     await cacheStore.bumpTxEpoch();
-    await cacheStore.del(`ali:tx:item:e${epoch}:ae${prevArchiveEpoch}:${id}`);
+    await cacheStore.del(`ali:tx:item:e${epoch}:ae${prevArchiveEpoch}:${id}`, { memoryOnly: true });
     // Broadcast confirmed deletion together with updated inventory.
     const noteInventory = await getCashNoteInventorySnapshot();
     publishTransactionEvent('delete', { ids: [String(id)], noteInventory });

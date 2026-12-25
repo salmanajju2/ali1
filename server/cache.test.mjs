@@ -217,6 +217,14 @@ test('L1 memory cache avoids repeated Redis commands and memoryOnly skips Redis 
     assert.equal(e2, e1 + 1);
     assert.equal(await store.getTxEpoch(), e2);
     assert.equal(getCalls, getsAfterFirstEpoch);
+
+    // Reading a key present only in Redis populates L1 RAM so subsequent reads cost 0 Redis commands
+    backing.set('ali:remote:key', JSON.stringify({ hello: 'world' }));
+    const remoteGetsBefore = getCalls;
+    assert.deepEqual(await store.get('ali:remote:key'), { hello: 'world' });
+    assert.equal(getCalls, remoteGetsBefore + 1);
+    assert.deepEqual(await store.get('ali:remote:key'), { hello: 'world' });
+    assert.equal(getCalls, remoteGetsBefore + 1);
   } finally {
     await store.close();
   }

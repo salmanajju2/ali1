@@ -39,7 +39,7 @@ function buildRedisOptions(redisUrl) {
 function createCacheStore(options = {}) {
   const redisUrl = normalizeRedisUrl(options.redisUrl);
   const maxMemoryEntries = Math.max(50, Number(options.maxMemoryEntries) || DEFAULT_MAX_MEMORY_ENTRIES);
-  const epochCacheMs = Math.max(0, Number(options.epochCacheMs ?? 5000) || 0);
+  const epochCacheMs = Math.max(0, Number(options.epochCacheMs ?? 300_000) || 0);
 
   // Local L1/fallback store: key -> { valueJson, expiresAt }
   const memoryMap = new Map();
@@ -123,7 +123,8 @@ function createCacheStore(options = {}) {
         const raw = await redis.get(key);
         if (raw !== null && raw !== undefined) {
           const parsed = JSON.parse(raw);
-          const l1Ttl = Math.max(1, Math.min(Number(options.l1TtlSeconds) || 30, 60));
+          // Cache Redis hits in L1 Node RAM longer to avoid repeated Redis GET commands and bandwidth.
+          const l1Ttl = Math.max(1, Math.min(Number(options.l1TtlSeconds) || 900, 1800));
           setMemory(key, raw, l1Ttl);
           return parsed;
         }
