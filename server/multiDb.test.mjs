@@ -382,3 +382,38 @@ test('archiveTransactionsToAiven verifies counts & sums before deleting from Neo
   assert.equal(neonRows.has(12), true);
   assert.ok(neonSqlLog.some((s) => s.includes("SET LOCAL app.skip_change_log = 'on'")));
 });
+
+test('queryAllShards and queryShardsForDateRange keep serving live shards when archive shard is offline', async () => {
+  const hotPool = {
+    async query(sql) {
+      if (sql.includes('MIN(date)')) {
+        return { rows: [{ min_date: '2026-12-01T00:00:00.000Z', max_date: '2026-12-25T12:00:00.000Z', cnt: '10' }] };
+      }
+      return { rowCount: 1, rows: [{ id: '9001', date: '2026-12-25T10:00:00.000Z' }] };
+    },
+  };
+  const deadArchivePool = {
+    async query() {
+      const err = new Error('getaddrinfo ENOTFOUND archive.example.com');
+      err.code = 'ENOTFOUND';
+      throw err;
+    },
+  };
+
+  const manager = createMultiDbManager({
+    primaryUrl: 'postgresql://u:p@neon.example.com/neondb',
+    primaryPoolOverride: hotPool,
+    archivePoolsOverride: [{ label: 'archive-1', host: 'archive.example.com', pool: deadArchivePool }],
+    schemaEnsurer: async () => {},
+    readOnlyChecker: async () => false,
+    sizeChecker: async () => 12,
+  });
+
+  const allRes = await manager.queryAllShards('SELECT id, date FROM transactions');
+  assert.equal(allRes.length, 1);
+  assert.equal(allRes[0].result.rows[0].id, '9001');
+
+  const rangeRes = await manager.queryShardsForDateRange('2026-11-01', '2026-12-25', 'SELECT id, date FROM transactions');
+  assert.equal(rangeRes.length, 1);
+  assert.equal(rangeRes[0].result.rows[0].id, '9001');
+});

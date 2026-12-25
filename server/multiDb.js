@@ -448,6 +448,20 @@ function createMultiDbManager({
     return successes;
   }
 
+  async function queryWithOptionalArchives(hotList, archiveList, sql, params = []) {
+    const hotPromise = hotList.length > 0
+      ? queryEntries(hotList, sql, params, { strict: true })
+      : Promise.resolve([]);
+    const archivePromise = archiveList.length > 0
+      ? queryEntries(archiveList, sql, params, { strict: false }).catch((err) => {
+          console.warn('⚠️ Archive shard read failed; continuing with live shards:', err?.message || err);
+          return [];
+        })
+      : Promise.resolve([]);
+    const [hotRes, archiveRes] = await Promise.all([hotPromise, archivePromise]);
+    return [...hotRes, ...archiveRes];
+  }
+
   async function queryHotShards(sql, params = []) {
     if (shardEntries.length === 1) {
       const result = await queryRead(sql, params);
@@ -462,12 +476,11 @@ function createMultiDbManager({
   }
 
   async function queryAllShards(sql, params = []) {
-    const all = getAllReadableEntries();
-    if (all.length === 1) {
+    if (archiveEntries.length === 0 && shardEntries.length === 1) {
       const result = await queryRead(sql, params);
-      return [{ shard: all[0], result }];
+      return [{ shard: shardEntries[0], result }];
     }
-    return queryEntries(all, sql, params, { strict: true });
+    return queryWithOptionalArchives(shardEntries, archiveEntries, sql, params);
   }
 
   async function queryShardsForDateRange(rawDateFrom, rawDateTo, sql, params = []) {
@@ -483,7 +496,7 @@ function createMultiDbManager({
     const toExclusiveIso = parsedTo ? nextHistoryDate(parsedTo) : null;
 
     if (!fromIso && !toExclusiveIso) {
-      return queryEntries(all, sql, params, { strict: true });
+      return queryWithOptionalArchives(shardEntries, archiveEntries, sql, params);
     }
 
     await Promise.allSettled(all.map((entry) => refreshEntryDateBounds(entry)));
@@ -496,7 +509,9 @@ function createMultiDbManager({
     });
 
     const selected = matching.length > 0 ? matching : all;
-    return queryEntries(selected, sql, params, { strict: true });
+    const selectedHot = selected.filter((entry) => shardEntries.includes(entry));
+    const selectedArchive = selected.filter((entry) => archiveEntries.includes(entry));
+    return queryWithOptionalArchives(selectedHot, selectedArchive, sql, params);
   }
 
   async function queryRecentSmart(sql, limit) {

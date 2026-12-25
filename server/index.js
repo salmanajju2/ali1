@@ -622,11 +622,25 @@ function combineInventorySnapshots(snapshots) {
 
 let archiveEpoch = 1;
 let archiveChangedAt = 0;
+let archiveUnavailableUntil = 0;
 let lastKnownArchiveGlobalInv = null;
 const lastKnownArchiveUserInv = new Map();
 function markArchiveMutated() {
   archiveEpoch += 1;
   archiveChangedAt = Date.now();
+  archiveUnavailableUntil = 0;
+}
+function shouldAttemptArchiveRead() {
+  return dbManager.archiveEntries.length > 0 && Date.now() >= archiveUnavailableUntil;
+}
+function handleArchiveReadError(label, fallback, err) {
+  archiveUnavailableUntil = Date.now() + 60_000;
+  if (fallback) {
+    console.warn(`⚠️ ${label} unavailable; using cached archive snapshot:`, err?.message || err);
+    return fallback;
+  }
+  console.warn(`⚠️ ${label} unavailable; continuing with live hot DB only:`, err?.message || err);
+  return null;
 }
 
 // 5. REST API for Transactions (PostgreSQL + Multi-Shard Capacity Rollover)
@@ -642,20 +656,15 @@ async function getCashNoteInventorySnapshot() {
     return sumInventorySnapshots(res);
   });
 
-  const archiveSnapPromise = dbManager.archiveEntries.length > 0
+  const archiveSnapPromise = shouldAttemptArchiveRead()
     ? cacheStore.getOrSet(`ali:inv:arch:global:ae${archiveEpoch}`, 3600, async () => {
         const res = await dbManager.queryArchiveShards(hotSql);
         const snap = sumInventorySnapshots(res);
         lastKnownArchiveGlobalInv = snap;
+        archiveUnavailableUntil = 0;
         return snap;
-      }, { memoryOnly: true }).catch((err) => {
-        if (lastKnownArchiveGlobalInv) {
-          console.warn('⚠️ Archive global vault unavailable; using cached archive snapshot:', err?.message || err);
-          return lastKnownArchiveGlobalInv;
-        }
-        throw err;
-      })
-    : Promise.resolve(null);
+      }, { memoryOnly: true }).catch((err) => handleArchiveReadError('Archive global vault', lastKnownArchiveGlobalInv, err))
+    : Promise.resolve(lastKnownArchiveGlobalInv);
 
   const [hotSnap, archiveSnap] = await Promise.all([hotSnapPromise, archiveSnapPromise]);
   return combineInventorySnapshots([hotSnap, archiveSnap]);
@@ -694,21 +703,15 @@ async function getUserCashNoteInventorySnapshot(identityValues) {
     return sumInventorySnapshots(res);
   });
 
-  const archiveSnapPromise = dbManager.archiveEntries.length > 0
+  const archiveSnapPromise = shouldAttemptArchiveRead()
     ? cacheStore.getOrSet(`ali:inv:arch:user:ae${archiveEpoch}:${keysHash}`, 3600, async () => {
         const res = await dbManager.queryArchiveShards(userInvSql, [ownerKeys]);
         const snap = sumInventorySnapshots(res);
         lastKnownArchiveUserInv.set(keysHash, snap);
+        archiveUnavailableUntil = 0;
         return snap;
-      }, { memoryOnly: true }).catch((err) => {
-        const fallback = lastKnownArchiveUserInv.get(keysHash);
-        if (fallback) {
-          console.warn('⚠️ Archive user vault unavailable; using cached archive snapshot:', err?.message || err);
-          return fallback;
-        }
-        throw err;
-      })
-    : Promise.resolve(null);
+      }, { memoryOnly: true }).catch((err) => handleArchiveReadError('Archive user vault', lastKnownArchiveUserInv.get(keysHash) || null, err))
+    : Promise.resolve(lastKnownArchiveUserInv.get(keysHash) || null);
 
   const [hotSnap, archiveSnap] = await Promise.all([hotSnapPromise, archiveSnapPromise]);
   return combineInventorySnapshots([hotSnap, archiveSnap]);
@@ -810,20 +813,14 @@ async function getOverviewSummarySnapshot(authUser) {
     queryOverviewSliceFromShards(dbManager.queryHotShards, isAdmin, ownerKeys)
   ));
 
-  const archivePromise = dbManager.archiveEntries.length > 0
+  const archivePromise = shouldAttemptArchiveRead()
     ? cacheStore.getOrSet(`ali:sum:arch:ae${archiveEpoch}:${scopeHash}`, 3600, async () => {
         const slice = await queryOverviewSliceFromShards(dbManager.queryArchiveShards, isAdmin, ownerKeys);
         lastKnownArchiveOverview.set(scopeHash, slice);
+        archiveUnavailableUntil = 0;
         return slice;
-      }, { memoryOnly: true }).catch((err) => {
-        const fallback = lastKnownArchiveOverview.get(scopeHash);
-        if (fallback) {
-          console.warn('⚠️ Archive summary unavailable; using cached archive summary:', err?.message || err);
-          return fallback;
-        }
-        throw err;
-      })
-    : Promise.resolve(null);
+      }, { memoryOnly: true }).catch((err) => handleArchiveReadError('Archive summary', lastKnownArchiveOverview.get(scopeHash) || null, err))
+    : Promise.resolve(lastKnownArchiveOverview.get(scopeHash) || null);
 
   const [hotSlice, archiveSlice] = await Promise.all([hotPromise, archivePromise]);
   return {
@@ -1201,12 +1198,15 @@ app.get('/api/transactions/:id', async (req, res) => {
       WHERE id = $1
     `, [id]);
     let foundRow = hotResults.flatMap(({ result }) => result.rows)[0];
-    if (!foundRow && dbManager.archiveEntries.length > 0) {
+    if (!foundRow && shouldAttemptArchiveRead()) {
       const archiveResults = await dbManager.queryArchiveShards(`
         SELECT ${transactionSelectFields}
         FROM transactions
         WHERE id = $1
-      `, [id]);
+      `, [id]).catch((err) => {
+        handleArchiveReadError('Archive transaction lookup', null, err);
+        return [];
+      });
       foundRow = archiveResults.flatMap(({ result }) => result.rows)[0];
     }
     if (!foundRow) return res.status(404).json({ error: 'Transaction not found.' });
